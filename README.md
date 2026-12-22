@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库只包含 **Phase 1.1：项目初始化** 的实现。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现 **Phase 1.1：项目初始化** 与 **Phase 1.2：数据模型定义**。
 
 ## 当前能力
 
@@ -11,8 +11,9 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - 健康检查端点：
   - `GET /healthz`
   - `GET /readyz`
+- 数据模型：`Workflow`、`WorkflowRun`、`Step`、`StepRun`，以及共享状态枚举和 JSON 序列化规则
 
-当前阶段不包含数据库、工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成。
+当前仓库不包含数据库、工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成。
 
 ## 环境要求
 
@@ -50,6 +51,12 @@ curl http://127.0.0.1:8080/readyz
 ```
 
 非 GET 请求会返回 `405 Method Not Allowed`。
+
+## 数据模型
+
+Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、共享状态枚举与 JSON 规则。字段说明、关联关系和规划中的表结构见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+
+当前只定义模型，尚未接入数据库、编写 Migration 或实现 Repository。
 
 ## 配置
 
@@ -100,7 +107,8 @@ opsflow/
 │   ├── api/
 │   │   ├── handler/
 │   │   └── router/
-│   └── config/
+│   ├── config/
+│   └── model/
 ├── configs/
 ├── docs/
 ├── Makefile
@@ -110,6 +118,7 @@ opsflow/
 
 ## 已知限制
 
-- `/readyz` 当前不检查数据库或外部系统，因为 Phase 1.1 尚未引入这些依赖。
+- `/readyz` 当前不检查数据库或外部系统，因为尚未引入这些依赖。
+- 数据模型尚未落库；Migration 与 Repository 属于 Phase 1.3。
 - 服务未实现优雅停机；该能力属于后续持久化阶段。
-- 尚未实现 API 鉴权、工作流、Tool 接口和任务执行。
+- 尚未实现 API 鉴权、工作流执行、Tool 接口和任务执行。
