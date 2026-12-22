@@ -208,3 +208,37 @@ func TestModelAssociations(t *testing.T) {
 		t.Error("workflow ID is empty")
 	}
 }
+
+func TestStatusSQLValueAndScan(t *testing.T) {
+	value, err := StatusSuccess.Value()
+	if err != nil {
+		t.Fatalf("Value() error = %v", err)
+	}
+	if value != "SUCCESS" {
+		t.Errorf("Value() = %v, want SUCCESS", value)
+	}
+
+	var status Status
+	if err := status.Scan([]byte("WAITING_APPROVAL")); err != nil {
+		t.Fatalf("Scan([]byte) error = %v", err)
+	}
+	if status != StatusWaitingApproval {
+		t.Errorf("status = %q, want WAITING_APPROVAL", status)
+	}
+	if err := status.Scan("PENDING"); err != nil {
+		t.Fatalf("Scan(string) error = %v", err)
+	}
+	if status != StatusPending {
+		t.Errorf("status = %q, want PENDING", status)
+	}
+
+	if _, err := Status("UNKNOWN").Value(); err == nil {
+		t.Error("Value() on invalid status: got nil error, want error")
+	}
+	if err := status.Scan("unknown"); err == nil {
+		t.Error("Scan(invalid): got nil error, want error")
+	}
+	if err := status.Scan(123); err == nil {
+		t.Error("Scan(int): got nil error, want error")
+	}
+}

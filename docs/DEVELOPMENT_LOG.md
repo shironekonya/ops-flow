@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段一 工程初始化
-- 当前任务：Phase 1.3 数据库（Migration + Workflow Repository）
+- 当前任务：Phase 1.3 数据库（已完成）
 - 最后完成日期：2026-12-22
-- Git Commit：2ebcd6e8504adce160bfcb7dcfb14189c6961303
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -31,16 +31,19 @@
 - [x] 定义数据库模型与关联
 - [x] 编写模型测试
 
-### Phase 1.3 数据库（本轮范围）
+### Phase 1.3 数据库
 
 - [x] 选择 GORM 作为 ORM，追加模型 `gorm` 标签与 `TableName()`
 - [x] 扩展数据库与优雅关闭配置，支持 `OPSFLOW_*` 环境变量覆盖
 - [x] 创建三张表的 up/down Migration
 - [x] 实现 `internal/database` 连接池、Ping 和关闭
 - [x] 实现 `cmd/migrate` 与 `make migrate`
-- [x] 实现 `WorkflowRepository` 的 Create / GetByID / List / Update / Delete
+- [x] 实现 `WorkflowRepository` 的 CRUD
+- [x] 实现 `WorkflowRunRepository` 的 Create / GetByID / ListByWorkflowID / Update / Delete
+- [x] 实现 `StepRunRepository` 的 Create / GetByID / ListByRunID / Update / Delete
+- [x] 为 `Status` 追加 `driver.Valuer` / `sql.Scanner`，保证数据库读写都校验枚举
 - [x] 接入 PostgreSQL 到 server，实现 SIGINT/SIGTERM 优雅关闭
-- [x] 编写 Repository 输入校验测试与真实 DB 集成测试
+- [x] 编写三个 Repository 的输入校验测试与真实 DB 集成测试
 
 ## 进行中
 
@@ -48,10 +51,10 @@
 
 ## 未完成
 
-- [ ] `WorkflowRunRepository` 与 `StepRunRepository`
 - [ ] 工作流 API
 - [ ] ID 生成逻辑
 - [ ] `/readyz` 数据库健康检查
+- [ ] 真实 PostgreSQL 上的集成测试执行
 
 ## 测试结果
 
@@ -63,9 +66,9 @@
 
 ## 技术问题
 
-- 本机无 PostgreSQL / psql / sqlc / Docker，因此 Repository 集成测试默认跳过，未用 Mock 冒充真实数据库。
+- 本机无 psql / sqlc / Docker；`127.0.0.1:5432` 有监听但未提供 DSN，因此 Repository 集成测试默认跳过，未用 Mock 冒充真实数据库。
 - Windows Git Bash 中向进程发送 SIGTERM/SIGINT 未触发服务的优雅关闭日志，该项未在本机验证。
 
 ## 下一步
 
-- 继续 Phase 1.3：实现 `WorkflowRunRepository` 与 `StepRunRepository`，并补充真实数据库集成测试。
+- Phase 1.4：定义统一 Tool 接口与 ToolRegistry，实现 Mock Tool。

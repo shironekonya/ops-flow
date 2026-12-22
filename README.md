@@ -16,7 +16,7 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - `WorkflowRepository` 的 CRUD 操作
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成，也未实现 `WorkflowRunRepository` 和 `StepRunRepository`。
+当前仓库不包含工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成。
 
 ## 环境要求
 
@@ -71,7 +71,13 @@ OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=di
 
 Migration 文件位于 `migrations/`，当前包含 `workflows`、`workflow_runs`、`step_runs` 三张表。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
 
-`WorkflowRepository` 提供 `Create`、`GetByID`、`List`、`Update`、`Delete`。`Create` 要求调用方提供 `Workflow.ID`，本阶段不实现 ID 生成。
+三个 Repository 均提供基础 CRUD：
+
+- `WorkflowRepository`：`Create` / `GetByID` / `List` / `Update` / `Delete`
+- `WorkflowRunRepository`：`Create` / `GetByID` / `ListByWorkflowID` / `Update` / `Delete`
+- `StepRunRepository`：`Create` / `GetByID` / `ListByRunID` / `Update` / `Delete`
+
+`Create` 要求调用方提供实体 ID，本阶段不实现 ID 生成。未找到记录返回 `repository.ErrNotFound`。
 
 ## 配置
 
@@ -145,7 +151,6 @@ opsflow/
 ## 已知限制
 
 - `/readyz` 当前不检查数据库连接状态。
-- 只实现了 `WorkflowRepository`；`WorkflowRunRepository` 与 `StepRunRepository` 尚未实现。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
 - 尚未实现工作流 API、ID 生成、Tool 接口和任务执行。
