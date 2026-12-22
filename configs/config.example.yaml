@@ -7,9 +7,18 @@ server:
   read_timeout_seconds: 5
   write_timeout_seconds: 10
   idle_timeout_seconds: 60
+  shutdown_timeout_seconds: 10
 
 log:
   # Supported levels: debug, info, warn, error.
   level: info
   # Supported formats: json, text.
   format: json
+
+database:
+  # Leave empty to disable database initialization.
+  # Example: postgres://opsflow:password@localhost:5432/opsflow?sslmode=disable
+  dsn: ""
+  max_open_conns: 10
+  max_idle_conns: 5
+  conn_max_lifetime_seconds: 300

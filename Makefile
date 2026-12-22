@@ -3,7 +3,7 @@ BINARY ?= opsflow
 BUILD_DIR ?= bin
 CONFIG ?= configs/config.yaml
 
-.PHONY: build run test lint clean
+.PHONY: build run test lint migrate clean
 
 build:
 	mkdir -p $(BUILD_DIR)
@@ -17,6 +17,9 @@ test:
 
 lint:
 	$(GO) vet ./...
+
+migrate:
+	$(GO) run ./cmd/migrate -config $(CONFIG) -dir migrations
 
 clean:
 	rm -rf $(BUILD_DIR)

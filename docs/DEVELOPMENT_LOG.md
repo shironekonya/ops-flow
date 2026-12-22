@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段一 工程初始化
-- 当前任务：Phase 1.2 数据模型
+- 当前任务：Phase 1.3 数据库（Migration + Workflow Repository）
 - 最后完成日期：2026-12-22
-- Git Commit：5cfba19637720a0fb8c45648016d3b4d34336060
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -27,10 +27,20 @@
 
 - [x] 定义 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 数据结构
 - [x] 定义共享 `Status` 状态枚举
-- [x] 定义 JSON 序列化规则（snake_case、严格状态、duration 字符串、JSONObject、可空字段）
-- [x] 定义数据库模型（字段、类型、表结构规划，尚未落库）
-- [x] 定义模型关联（Workflow → Steps，WorkflowRun → Workflow，StepRun → WorkflowRun / Step）
+- [x] 定义 JSON 序列化规则
+- [x] 定义数据库模型与关联
 - [x] 编写模型测试
+
+### Phase 1.3 数据库（本轮范围）
+
+- [x] 选择 GORM 作为 ORM，追加模型 `gorm` 标签与 `TableName()`
+- [x] 扩展数据库与优雅关闭配置，支持 `OPSFLOW_*` 环境变量覆盖
+- [x] 创建三张表的 up/down Migration
+- [x] 实现 `internal/database` 连接池、Ping 和关闭
+- [x] 实现 `cmd/migrate` 与 `make migrate`
+- [x] 实现 `WorkflowRepository` 的 Create / GetByID / List / Update / Delete
+- [x] 接入 PostgreSQL 到 server，实现 SIGINT/SIGTERM 优雅关闭
+- [x] 编写 Repository 输入校验测试与真实 DB 集成测试
 
 ## 进行中
 
@@ -38,22 +48,24 @@
 
 ## 未完成
 
-- [ ] 数据库接入与 Migration
-- [ ] Repository 实现
-- [ ] 工作流引擎
-- [ ] Tool 接口与注册器
-- [ ] 优雅停机
+- [ ] `WorkflowRunRepository` 与 `StepRunRepository`
+- [ ] 工作流 API
+- [ ] ID 生成逻辑
+- [ ] `/readyz` 数据库健康检查
 
 ## 测试结果
 
-- 单元测试：通过（`go test ./...`；`internal/model` 6 个测试全部通过）
-- 集成测试：无新增；Phase 1.1 健康检查验证仍有效
+- 单元测试：通过（`go test ./...`；`internal/config`、`internal/model`、`internal/repository` 均通过）
+- 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
+- 接口冒烟：通过（无数据库配置时 `/healthz`、`/readyz` 返回 200）
+- 优雅关闭：代码已实现；Windows Git Bash 下发送 SIGTERM/SIGINT 未能触发 Go 信号处理，未在本机确认
 
 ## 技术问题
 
-- 无
+- 本机无 PostgreSQL / psql / sqlc / Docker，因此 Repository 集成测试默认跳过，未用 Mock 冒充真实数据库。
+- Windows Git Bash 中向进程发送 SIGTERM/SIGINT 未触发服务的优雅关闭日志，该项未在本机验证。
 
 ## 下一步
 
-- Phase 1.3：接入 PostgreSQL，编写 Migration，实现 Workflow / WorkflowRun / StepRun Repository
+- 继续 Phase 1.3：实现 `WorkflowRunRepository` 与 `StepRunRepository`，并补充真实数据库集成测试。

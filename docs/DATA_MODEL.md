@@ -1,6 +1,6 @@
 # OpsFlow 数据模型
 
-本文件描述 Phase 1.2 定义的数据模型与 JSON 规则。当前仓库尚未接入数据库，也未编写 Migration；表结构将在 Phase 1.3 以 Migration 形式落地。
+本文件描述 Phase 1.2 定义的数据模型与 JSON 规则，以及 Phase 1.3 落地的表结构。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
 
 ## 类型约定
 
@@ -93,4 +93,4 @@
 | started_at | TIMESTAMPTZ | NULL |
 | finished_at | TIMESTAMPTZ | NULL |
 
-`status` 列在 Migration 中应增加 CHECK 约束，只允许上表中的六个枚举值。
+`status` 列在 Migration 中已增加 CHECK 约束，只允许上表中的六个枚举值。

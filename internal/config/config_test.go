@@ -141,3 +141,49 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Errorf("Load() error = %q, want read config error", err.Error())
 	}
 }
+
+func TestDatabaseEnvironmentOverrides(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+
+	t.Setenv("OPSFLOW_SERVER_SHUTDOWN_TIMEOUT_SECONDS", "20")
+	t.Setenv("OPSFLOW_DATABASE_DSN", "postgres://user:pass@localhost:5432/opsflow?sslmode=disable")
+	t.Setenv("OPSFLOW_DATABASE_MAX_OPEN_CONNS", "20")
+	t.Setenv("OPSFLOW_DATABASE_MAX_IDLE_CONNS", "10")
+	t.Setenv("OPSFLOW_DATABASE_CONN_MAX_LIFETIME_SECONDS", "600")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Server.ShutdownTimeoutSeconds != 20 {
+		t.Errorf("ShutdownTimeoutSeconds = %d, want 20", cfg.Server.ShutdownTimeoutSeconds)
+	}
+	if cfg.Database.DSN != "postgres://user:pass@localhost:5432/opsflow?sslmode=disable" {
+		t.Errorf("Database.DSN = %q", cfg.Database.DSN)
+	}
+	if cfg.Database.MaxOpenConns != 20 || cfg.Database.MaxIdleConns != 10 {
+		t.Errorf("pool sizes = %d/%d, want 20/10", cfg.Database.MaxOpenConns, cfg.Database.MaxIdleConns)
+	}
+	if cfg.Database.ConnMaxLifetimeSeconds != 600 {
+		t.Errorf("ConnMaxLifetimeSeconds = %d, want 600", cfg.Database.ConnMaxLifetimeSeconds)
+	}
+}
+
+func TestEmptyDatabaseDSNIsAllowed(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+	t.Setenv("OPSFLOW_DATABASE_DSN", "")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if cfg.Database.DSN != "" {
+		t.Errorf("Database.DSN = %q, want empty", cfg.Database.DSN)
+	}
+}

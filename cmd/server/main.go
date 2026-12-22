@@ -2,16 +2,22 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
+
+	"gorm.io/gorm"
 
 	"opsflow/internal/api/router"
 	"opsflow/internal/config"
+	"opsflow/internal/database"
 )
 
 func main() {
@@ -21,7 +27,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (runErr error) {
 	configPath := flag.String("config", config.Path(), "path to YAML configuration file")
 	flag.Parse()
 
@@ -35,6 +41,28 @@ func run() error {
 		return err
 	}
 
+	var db *gorm.DB
+	if cfg.Database.DSN != "" {
+		db, err = database.Open(database.Config{
+			DSN:             cfg.Database.DSN,
+			MaxOpenConns:    cfg.Database.MaxOpenConns,
+			MaxIdleConns:    cfg.Database.MaxIdleConns,
+			ConnMaxLifetime: time.Duration(cfg.Database.ConnMaxLifetimeSeconds) * time.Second,
+			PingTimeout:     5 * time.Second,
+		})
+		if err != nil {
+			return err
+		}
+		logger.Info("database connected", "max_open_conns", cfg.Database.MaxOpenConns)
+	} else {
+		logger.Info("database disabled: database.dsn is empty")
+	}
+	defer func() {
+		if err := database.Close(db); err != nil && runErr == nil {
+			runErr = fmt.Errorf("close database: %w", err)
+		}
+	}()
+
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
 		Handler:           router.New(logger),
@@ -44,6 +72,15 @@ func run() error {
 		ReadHeaderTimeout: time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
 	}
 
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.ListenAndServe()
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	logger.Info("starting opsflow server",
 		"addr", cfg.Server.Addr,
 		"config", *configPath,
@@ -51,10 +88,24 @@ func run() error {
 		"log_format", cfg.Log.Format,
 	)
 
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("serve http: %w", err)
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutting down opsflow server", "signal", sig.String())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Server.ShutdownTimeoutSeconds)*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			return fmt.Errorf("shutdown http server: %w", err)
+		}
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("serve http: %w", err)
+		}
+		return nil
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("serve http: %w", err)
+		}
+		return nil
 	}
-	return nil
 }
 
 func newLogger(cfg config.LogConfig) (*slog.Logger, error) {

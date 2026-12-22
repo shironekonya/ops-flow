@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现 **Phase 1.1：项目初始化** 与 **Phase 1.2：数据模型定义**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现 **Phase 1.1：项目初始化**、**Phase 1.2：数据模型定义**，以及 Phase 1.3 的 Migration、数据库连接池、Workflow Repository 和优雅关闭。
 
 ## 当前能力
 
@@ -12,8 +12,11 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
   - `GET /healthz`
   - `GET /readyz`
 - 数据模型：`Workflow`、`WorkflowRun`、`Step`、`StepRun`，以及共享状态枚举和 JSON 序列化规则
+- PostgreSQL 连接池与 Migration 命令
+- `WorkflowRepository` 的 CRUD 操作
+- SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含数据库、工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成。
+当前仓库不包含工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成，也未实现 `WorkflowRunRepository` 和 `StepRunRepository`。
 
 ## 环境要求
 
@@ -56,7 +59,19 @@ curl http://127.0.0.1:8080/readyz
 
 Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、共享状态枚举与 JSON 规则。字段说明、关联关系和规划中的表结构见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
 
-当前只定义模型，尚未接入数据库、编写 Migration 或实现 Repository。
+## 数据库
+
+数据库通过 `database.dsn` 配置；留空时服务仍可启动，但不会初始化数据库连接。
+
+应用 Migration：
+
+```bash
+OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=disable' make migrate
+```
+
+Migration 文件位于 `migrations/`，当前包含 `workflows`、`workflow_runs`、`step_runs` 三张表。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+
+`WorkflowRepository` 提供 `Create`、`GetByID`、`List`、`Update`、`Delete`。`Create` 要求调用方提供 `Workflow.ID`，本阶段不实现 ID 生成。
 
 ## 配置
 
@@ -76,8 +91,13 @@ Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、
 | `server.read_timeout_seconds` | `OPSFLOW_SERVER_READ_TIMEOUT_SECONDS` | `5` |
 | `server.write_timeout_seconds` | `OPSFLOW_SERVER_WRITE_TIMEOUT_SECONDS` | `10` |
 | `server.idle_timeout_seconds` | `OPSFLOW_SERVER_IDLE_TIMEOUT_SECONDS` | `60` |
+| `server.shutdown_timeout_seconds` | `OPSFLOW_SERVER_SHUTDOWN_TIMEOUT_SECONDS` | `10` |
 | `log.level` | `OPSFLOW_LOG_LEVEL` | `info` |
 | `log.format` | `OPSFLOW_LOG_FORMAT` | `json` |
+| `database.dsn` | `OPSFLOW_DATABASE_DSN` | 空（禁用数据库） |
+| `database.max_open_conns` | `OPSFLOW_DATABASE_MAX_OPEN_CONNS` | `10` |
+| `database.max_idle_conns` | `OPSFLOW_DATABASE_MAX_IDLE_CONNS` | `5` |
+| `database.conn_max_lifetime_seconds` | `OPSFLOW_DATABASE_CONN_MAX_LIFETIME_SECONDS` | `300` |
 
 支持的日志级别：`debug`、`info`、`warn`、`error`。  
 支持的日志格式：`json`、`text`。
@@ -95,6 +115,7 @@ make build   # 构建二进制到 bin/opsflow
 make run     # 启动开发服务器
 make test    # 运行单元测试
 make lint    # 运行 go vet
+make migrate # 应用数据库 Migration（需设置 DSN）
 make clean   # 删除构建产物
 ```
 
@@ -102,15 +123,20 @@ make clean   # 删除构建产物
 
 ```text
 opsflow/
-├── cmd/server/main.go
+├── cmd/
+│   ├── migrate/main.go
+│   └── server/main.go
 ├── internal/
 │   ├── api/
 │   │   ├── handler/
 │   │   └── router/
 │   ├── config/
-│   └── model/
+│   ├── database/
+│   ├── model/
+│   └── repository/
 ├── configs/
 ├── docs/
+├── migrations/
 ├── Makefile
 ├── go.mod
 └── README.md
@@ -118,7 +144,8 @@ opsflow/
 
 ## 已知限制
 
-- `/readyz` 当前不检查数据库或外部系统，因为尚未引入这些依赖。
-- 数据模型尚未落库；Migration 与 Repository 属于 Phase 1.3。
-- 服务未实现优雅停机；该能力属于后续持久化阶段。
-- 尚未实现 API 鉴权、工作流执行、Tool 接口和任务执行。
+- `/readyz` 当前不检查数据库连接状态。
+- 只实现了 `WorkflowRepository`；`WorkflowRunRepository` 与 `StepRunRepository` 尚未实现。
+- Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
+- 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
+- 尚未实现工作流 API、ID 生成、Tool 接口和任务执行。

@@ -21,16 +21,18 @@ const (
 
 // Config is the root configuration for OpsFlow.
 type Config struct {
-	Server ServerConfig `yaml:"server"`
-	Log    LogConfig    `yaml:"log"`
+	Server   ServerConfig   `yaml:"server"`
+	Log      LogConfig      `yaml:"log"`
+	Database DatabaseConfig `yaml:"database"`
 }
 
 // ServerConfig contains HTTP server settings.
 type ServerConfig struct {
-	Addr                string `yaml:"addr"`
-	ReadTimeoutSeconds  int    `yaml:"read_timeout_seconds"`
-	WriteTimeoutSeconds int    `yaml:"write_timeout_seconds"`
-	IdleTimeoutSeconds  int    `yaml:"idle_timeout_seconds"`
+	Addr                   string `yaml:"addr"`
+	ReadTimeoutSeconds     int    `yaml:"read_timeout_seconds"`
+	WriteTimeoutSeconds    int    `yaml:"write_timeout_seconds"`
+	IdleTimeoutSeconds     int    `yaml:"idle_timeout_seconds"`
+	ShutdownTimeoutSeconds int    `yaml:"shutdown_timeout_seconds"`
 }
 
 // LogConfig contains structured logging settings.
@@ -39,18 +41,34 @@ type LogConfig struct {
 	Format string `yaml:"format"`
 }
 
+// DatabaseConfig contains PostgreSQL connection settings.
+// An empty DSN disables database initialization.
+type DatabaseConfig struct {
+	DSN                    string `yaml:"dsn"`
+	MaxOpenConns           int    `yaml:"max_open_conns"`
+	MaxIdleConns           int    `yaml:"max_idle_conns"`
+	ConnMaxLifetimeSeconds int    `yaml:"conn_max_lifetime_seconds"`
+}
+
 // Default returns the built-in baseline configuration.
 func Default() Config {
 	return Config{
 		Server: ServerConfig{
-			Addr:                ":8080",
-			ReadTimeoutSeconds:  5,
-			WriteTimeoutSeconds: 10,
-			IdleTimeoutSeconds:  60,
+			Addr:                   ":8080",
+			ReadTimeoutSeconds:     5,
+			WriteTimeoutSeconds:    10,
+			IdleTimeoutSeconds:     60,
+			ShutdownTimeoutSeconds: 10,
 		},
 		Log: LogConfig{
 			Level:  "info",
 			Format: "json",
+		},
+		Database: DatabaseConfig{
+			DSN:                    "",
+			MaxOpenConns:           10,
+			MaxIdleConns:           5,
+			ConnMaxLifetimeSeconds: 300,
 		},
 	}
 }
@@ -105,8 +123,21 @@ func applyEnv(cfg *Config) error {
 		{"OPSFLOW_SERVER_IDLE_TIMEOUT_SECONDS", func(v string) error {
 			return setPositiveIntField(&cfg.Server.IdleTimeoutSeconds, "idle_timeout_seconds", v)
 		}},
+		{"OPSFLOW_SERVER_SHUTDOWN_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Server.ShutdownTimeoutSeconds, "shutdown_timeout_seconds", v)
+		}},
 		{"OPSFLOW_LOG_LEVEL", func(v string) error { return setStringField(&cfg.Log.Level, "log.level", v) }},
 		{"OPSFLOW_LOG_FORMAT", func(v string) error { return setStringField(&cfg.Log.Format, "log.format", v) }},
+		{"OPSFLOW_DATABASE_DSN", func(v string) error { return setStringAllowEmpty(&cfg.Database.DSN, "database.dsn", v) }},
+		{"OPSFLOW_DATABASE_MAX_OPEN_CONNS", func(v string) error {
+			return setPositiveIntField(&cfg.Database.MaxOpenConns, "max_open_conns", v)
+		}},
+		{"OPSFLOW_DATABASE_MAX_IDLE_CONNS", func(v string) error {
+			return setPositiveIntField(&cfg.Database.MaxIdleConns, "max_idle_conns", v)
+		}},
+		{"OPSFLOW_DATABASE_CONN_MAX_LIFETIME_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Database.ConnMaxLifetimeSeconds, "conn_max_lifetime_seconds", v)
+		}},
 	}
 
 	for _, override := range overrides {
@@ -127,6 +158,11 @@ func setStringField(dst *string, field, value string) error {
 		return fmt.Errorf("%s must not be empty", field)
 	}
 	*dst = value
+	return nil
+}
+
+func setStringAllowEmpty(dst *string, field, value string) error {
+	*dst = strings.TrimSpace(value)
 	return nil
 }
 
@@ -157,6 +193,22 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.IdleTimeoutSeconds <= 0 {
 		return errors.New("server.idle_timeout_seconds must be greater than zero")
+	}
+	if c.Server.ShutdownTimeoutSeconds <= 0 {
+		return errors.New("server.shutdown_timeout_seconds must be greater than zero")
+	}
+
+	if c.Database.MaxOpenConns <= 0 {
+		return errors.New("database.max_open_conns must be greater than zero")
+	}
+	if c.Database.MaxIdleConns <= 0 {
+		return errors.New("database.max_idle_conns must be greater than zero")
+	}
+	if c.Database.MaxIdleConns > c.Database.MaxOpenConns {
+		return errors.New("database.max_idle_conns must not exceed max_open_conns")
+	}
+	if c.Database.ConnMaxLifetimeSeconds <= 0 {
+		return errors.New("database.conn_max_lifetime_seconds must be greater than zero")
 	}
 
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
