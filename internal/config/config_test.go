@@ -1,0 +1,143 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+func TestLoadUsesYAMLAndKeepsDefaults(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: "127.0.0.1:9090"
+log:
+  format: text
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Server.Addr != "127.0.0.1:9090" {
+		t.Errorf("Server.Addr = %q, want %q", cfg.Server.Addr, "127.0.0.1:9090")
+	}
+	if cfg.Server.ReadTimeoutSeconds != 5 {
+		t.Errorf("Server.ReadTimeoutSeconds = %d, want default 5", cfg.Server.ReadTimeoutSeconds)
+	}
+	if cfg.Log.Level != "info" {
+		t.Errorf("Log.Level = %q, want default %q", cfg.Log.Level, "info")
+	}
+	if cfg.Log.Format != "text" {
+		t.Errorf("Log.Format = %q, want %q", cfg.Log.Format, "text")
+	}
+}
+
+func TestEnvironmentOverridesYAML(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: "127.0.0.1:8080"
+log:
+  level: info
+  format: json
+`)
+
+	t.Setenv("OPSFLOW_SERVER_ADDR", "0.0.0.0:7070")
+	t.Setenv("OPSFLOW_SERVER_READ_TIMEOUT_SECONDS", "15")
+	t.Setenv("OPSFLOW_LOG_LEVEL", "DEBUG")
+	t.Setenv("OPSFLOW_LOG_FORMAT", "text")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Server.Addr != "0.0.0.0:7070" {
+		t.Errorf("Server.Addr = %q, want %q", cfg.Server.Addr, "0.0.0.0:7070")
+	}
+	if cfg.Server.ReadTimeoutSeconds != 15 {
+		t.Errorf("Server.ReadTimeoutSeconds = %d, want 15", cfg.Server.ReadTimeoutSeconds)
+	}
+	if cfg.Log.Level != "debug" {
+		t.Errorf("Log.Level = %q, want %q", cfg.Log.Level, "debug")
+	}
+	if cfg.Log.Format != "text" {
+		t.Errorf("Log.Format = %q, want %q", cfg.Log.Format, "text")
+	}
+}
+
+func TestPathFromEnvironment(t *testing.T) {
+	t.Setenv(EnvConfigPath, "  /tmp/opsflow.yaml  ")
+	if got := Path(); got != "/tmp/opsflow.yaml" {
+		t.Errorf("Path() = %q, want %q", got, "/tmp/opsflow.yaml")
+	}
+}
+
+func TestLoadRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		env     map[string]string
+		want    string
+	}{
+		{
+			name: "invalid log level",
+			content: `
+log:
+  level: verbose
+`,
+			want: "log.level",
+		},
+		{
+			name: "unknown field",
+			content: `
+server:
+  unknown: true
+`,
+			want: "field unknown not found",
+		},
+		{
+			name: "invalid integer override",
+			content: `
+server:
+  addr: ":8080"
+`,
+			env:  map[string]string{"OPSFLOW_SERVER_READ_TIMEOUT_SECONDS": "abc"},
+			want: "OPSFLOW_SERVER_READ_TIMEOUT_SECONDS",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeConfig(t, tt.content)
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("Load() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Load() error = %q, want it to contain %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadMissingFile(t *testing.T) {
+	_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "read config") {
+		t.Errorf("Load() error = %q, want read config error", err.Error())
+	}
+}

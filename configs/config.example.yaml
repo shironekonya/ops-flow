@@ -1,0 +1,15 @@
+# OpsFlow server configuration.
+# Copy this file to configs/config.yaml for local development.
+
+server:
+  # Listen address. ":8080" listens on all interfaces on port 8080.
+  addr: ":8080"
+  read_timeout_seconds: 5
+  write_timeout_seconds: 10
+  idle_timeout_seconds: 60
+
+log:
+  # Supported levels: debug, info, warn, error.
+  level: info
+  # Supported formats: json, text.
+  format: json

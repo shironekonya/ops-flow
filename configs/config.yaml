@@ -1,0 +1,9 @@
+server:
+  addr: ":8080"
+  read_timeout_seconds: 5
+  write_timeout_seconds: 10
+  idle_timeout_seconds: 60
+
+log:
+  level: info
+  format: json

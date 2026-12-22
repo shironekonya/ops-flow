@@ -1,0 +1,176 @@
+// Package config loads OpsFlow configuration from YAML files and environment variables.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	// DefaultPath is the configuration file used when neither -config nor OPSFLOW_CONFIG is set.
+	DefaultPath = "configs/config.yaml"
+	// EnvConfigPath overrides the configuration file path.
+	EnvConfigPath = "OPSFLOW_CONFIG"
+)
+
+// Config is the root configuration for OpsFlow.
+type Config struct {
+	Server ServerConfig `yaml:"server"`
+	Log    LogConfig    `yaml:"log"`
+}
+
+// ServerConfig contains HTTP server settings.
+type ServerConfig struct {
+	Addr                string `yaml:"addr"`
+	ReadTimeoutSeconds  int    `yaml:"read_timeout_seconds"`
+	WriteTimeoutSeconds int    `yaml:"write_timeout_seconds"`
+	IdleTimeoutSeconds  int    `yaml:"idle_timeout_seconds"`
+}
+
+// LogConfig contains structured logging settings.
+type LogConfig struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
+}
+
+// Default returns the built-in baseline configuration.
+func Default() Config {
+	return Config{
+		Server: ServerConfig{
+			Addr:                ":8080",
+			ReadTimeoutSeconds:  5,
+			WriteTimeoutSeconds: 10,
+			IdleTimeoutSeconds:  60,
+		},
+		Log: LogConfig{
+			Level:  "info",
+			Format: "json",
+		},
+	}
+}
+
+// Path returns the configuration file path from the environment, or the default path.
+func Path() string {
+	if path := strings.TrimSpace(os.Getenv(EnvConfigPath)); path != "" {
+		return path
+	}
+	return DefaultPath
+}
+
+// Load reads a YAML configuration file, applies environment overrides, and validates the result.
+func Load(path string) (Config, error) {
+	if strings.TrimSpace(path) == "" {
+		return Config{}, errors.New("config path is empty")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+	}
+
+	cfg := Default()
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config %q: %w", path, err)
+	}
+
+	if err := applyEnv(&cfg); err != nil {
+		return Config{}, fmt.Errorf("apply environment overrides: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func applyEnv(cfg *Config) error {
+	overrides := []struct {
+		name  string
+		apply func(string) error
+	}{
+		{"OPSFLOW_SERVER_ADDR", func(v string) error { return setStringField(&cfg.Server.Addr, "addr", v) }},
+		{"OPSFLOW_SERVER_READ_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Server.ReadTimeoutSeconds, "read_timeout_seconds", v)
+		}},
+		{"OPSFLOW_SERVER_WRITE_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Server.WriteTimeoutSeconds, "write_timeout_seconds", v)
+		}},
+		{"OPSFLOW_SERVER_IDLE_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Server.IdleTimeoutSeconds, "idle_timeout_seconds", v)
+		}},
+		{"OPSFLOW_LOG_LEVEL", func(v string) error { return setStringField(&cfg.Log.Level, "log.level", v) }},
+		{"OPSFLOW_LOG_FORMAT", func(v string) error { return setStringField(&cfg.Log.Format, "log.format", v) }},
+	}
+
+	for _, override := range overrides {
+		value, ok := os.LookupEnv(override.name)
+		if !ok {
+			continue
+		}
+		if err := override.apply(value); err != nil {
+			return fmt.Errorf("%s: %w", override.name, err)
+		}
+	}
+	return nil
+}
+
+func setStringField(dst *string, field, value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	*dst = value
+	return nil
+}
+
+func setPositiveIntField(dst *int, field, value string) error {
+	value = strings.TrimSpace(value)
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return fmt.Errorf("%s must be an integer: %w", field, err)
+	}
+	if n <= 0 {
+		return fmt.Errorf("%s must be greater than zero", field)
+	}
+	*dst = n
+	return nil
+}
+
+// Validate checks that all configuration values are usable.
+func (c *Config) Validate() error {
+	c.Server.Addr = strings.TrimSpace(c.Server.Addr)
+	if c.Server.Addr == "" {
+		return errors.New("server.addr is required")
+	}
+	if c.Server.ReadTimeoutSeconds <= 0 {
+		return errors.New("server.read_timeout_seconds must be greater than zero")
+	}
+	if c.Server.WriteTimeoutSeconds <= 0 {
+		return errors.New("server.write_timeout_seconds must be greater than zero")
+	}
+	if c.Server.IdleTimeoutSeconds <= 0 {
+		return errors.New("server.idle_timeout_seconds must be greater than zero")
+	}
+
+	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
+	switch c.Log.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log.level %q is not supported", c.Log.Level)
+	}
+
+	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))
+	switch c.Log.Format {
+	case "json", "text":
+	default:
+		return fmt.Errorf("log.format %q is not supported", c.Log.Format)
+	}
+	return nil
+}
