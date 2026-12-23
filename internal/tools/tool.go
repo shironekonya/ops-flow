@@ -47,11 +47,16 @@ type ToolError struct {
 	Err      error
 }
 
-// Error implements the error interface.
+// Error implements the error interface. It includes the underlying error so
+// persisted execution records keep the root cause visible.
 func (e *ToolError) Error() string {
 	message := e.Message
-	if message == "" && e.Err != nil {
-		message = e.Err.Error()
+	if e.Err != nil {
+		if message == "" {
+			message = e.Err.Error()
+		} else {
+			message = fmt.Sprintf("%s: %s", message, e.Err)
+		}
 	}
 	if e.Tool != "" {
 		return fmt.Sprintf("tool %q (%s): %s", e.Tool, e.Category, message)

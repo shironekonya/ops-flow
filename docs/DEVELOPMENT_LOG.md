@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段二 工作流引擎
-- 当前任务：Phase 2.1 工作流定义（已完成）
+- 当前任务：Phase 2.2 执行引擎（已完成 WorkflowExecutor）
 - 最后完成日期：2026-12-23
-- Git Commit：3d6439b02cc4841f1102688e632d3dfe5a48fb7b
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -63,13 +63,21 @@
 - [x] 实现 `ValidateTools`（对接 ToolRegistry）与 `ToModel`
 - [x] 编写三步骤示例 `examples/deployment-check.yaml` 与解析测试
 
+### Phase 2.2 执行引擎（WorkflowExecutor）
+
+- [x] 实现 `StepExecutor`：通过 ToolRegistry 执行单步，叠加 step.Timeout 超时控制
+- [x] 实现 `WorkflowExecutor`：顺序执行、状态更新、输入输出传递、执行记录持久化、上下文取消
+- [x] 定义窄持久化接口 `WorkflowRunStore` / `StepRunStore`，现有 Repository 直接满足
+- [x] 修正 `ToolError.Error()` 使其包含底层错误，便于执行记录诊断
+- [x] 编写 11 个执行器单元测试（顺序执行、独立记录、输入输出传递、失败终止、取消、超时、持久化错误）
+
 ## 进行中
 
 - [ ] 无
 
 ## 未完成
 
-- [ ] 执行引擎、Worker 与工作流 API
+- [ ] Worker、重试与失败策略、工作流 API
 - [ ] ID 生成逻辑
 - [ ] `/readyz` 数据库健康检查
 - [ ] 真实 PostgreSQL 上的集成测试执行
@@ -77,7 +85,7 @@
 
 ## 测试结果
 
-- 单元测试：通过（`go test ./...`；`internal/workflow` 6 个测试（含 12 个非法用例）全部通过；其余包测试通过）
+- 单元测试：通过（`go test ./...`；`internal/executor` 11 个测试全部通过；其余包测试通过）
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：Phase 1.1 验证仍有效
@@ -90,4 +98,4 @@
 
 ## 下一步
 
-- Phase 2.2：实现 WorkflowExecutor / StepExecutor，顺序执行与状态更新。
+- Phase 2.3：实现 Worker，负责任务提交、消费、并发控制、启动恢复与优雅停机。

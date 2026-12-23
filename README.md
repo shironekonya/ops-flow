@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1：工作流 YAML 定义**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1：工作流 YAML 定义** 与 **Phase 2.2：WorkflowExecutor 顺序执行引擎**。
 
 ## 当前能力
 
@@ -16,9 +16,10 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - 统一 `Tool` 接口、`ToolRegistry`、可选参数校验、执行超时与 `ToolError` 统一错误结构
 - 可配置的 Mock Tool（用于测试）
 - 工作流 YAML Schema 解析、字段与工具名称校验、顺序步骤模型转换
+- `WorkflowExecutor` / `StepExecutor`：顺序执行、状态更新、输入输出传递、执行记录持久化、上下文取消与超时控制
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含执行引擎、Worker、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
+当前仓库不包含 Worker、重试与失败策略、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
 
 ## 环境要求
 
@@ -122,6 +123,19 @@ steps:
 - 步骤按 YAML 列表顺序执行；第一版不支持 DAG 或条件分支。
 - `Parse` / `ParseFile` 拒绝未知字段，并汇总所有校验错误；`ValidateTools` 可额外校验工具是否已注册；`ToModel` 转换为 `model.Workflow`。
 
+## 执行引擎
+
+Phase 2.2 在 `internal/executor` 实现了顺序工作流执行引擎：
+
+- `StepExecutor`：通过 `ToolRegistry` 执行单个步骤，叠加 `step.Timeout` 做超时控制。
+- `WorkflowExecutor`：接收 `ExecuteRequest{RunID, WorkflowID, Steps, Input}`，按步骤顺序执行：
+  - 每步输入 = 上一步输出与该步 `Config` 的合并（冲突时 `Config` 覆盖）；
+  - 创建并更新 `WorkflowRun` 与每个 `StepRun` 的状态（`PENDING` → `RUNNING` → `SUCCESS` / `FAILED` / `CANCELLED`）；
+  - 某步失败即终止后续步骤；`ctx` 取消标记 `CANCELLED`，超时/工具错误标记 `FAILED`。
+- 持久化依赖 `WorkflowRunStore` / `StepRunStore` 两个窄接口，现有 `*repository.*Repository` 直接满足。
+
+目前仅通过内存存储单元测试验证，尚未接入 Worker 或真实数据库运行。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -181,6 +195,7 @@ opsflow/
 │   │   └── router/
 │   ├── config/
 │   ├── database/
+│   ├── executor/
 │   ├── model/
 │   ├── repository/
 │   ├── tools/
@@ -200,5 +215,5 @@ opsflow/
 - `/readyz` 当前不检查数据库连接状态。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
-- 尚未实现工作流执行引擎、Worker、API、ID 生成和任务执行。
-- 工具接口与工作流 Schema 仅通过测试验证，尚未注册到 HTTP 服务或接入真实基础设施。
+- 尚未实现 Worker、重试与失败策略、工作流 API、ID 生成和任务提交。
+- 执行引擎、工具接口与工作流 Schema 仅通过测试验证，尚未注册到 HTTP 服务或接入真实数据库运行。
