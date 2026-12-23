@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段一 工程初始化
-- 当前任务：Phase 1.3 数据库（已完成）
-- 最后完成日期：2026-12-22
-- Git Commit：a693074b6425f92dd8c7207a395e717bb53956ce
+- 当前任务：Phase 1.4 工具接口（已完成）
+- 最后完成日期：2026-12-23
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -45,6 +45,15 @@
 - [x] 接入 PostgreSQL 到 server，实现 SIGINT/SIGTERM 优雅关闭
 - [x] 编写三个 Repository 的输入校验测试与真实 DB 集成测试
 
+### Phase 1.4 工具接口
+
+- [x] 定义统一 `Tool` 接口（Name / Description / Execute）
+- [x] 定义可选 `InputValidator` 接口
+- [x] 定义 `ToolError` 统一错误结构、错误分类与 sentinel 错误
+- [x] 实现 `ToolRegistry`：注册、查找、名称列表、参数校验、执行超时与错误包装
+- [x] 实现 `internal/tools/mock` 可配置 Mock Tool
+- [x] 编写 Registry 与 Mock Tool 单元测试
+
 ## 进行中
 
 - [ ] 无
@@ -55,13 +64,14 @@
 - [ ] ID 生成逻辑
 - [ ] `/readyz` 数据库健康检查
 - [ ] 真实 PostgreSQL 上的集成测试执行
+- [ ] 将工具注册到 HTTP 服务并接入真实基础设施
 
 ## 测试结果
 
-- 单元测试：通过（`go test ./...`；`internal/config`、`internal/model`、`internal/repository` 均通过）
+- 单元测试：通过（`go test ./...`；`internal/tools` 9 个测试、`internal/tools/mock` 4 个测试全部通过）
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
-- 接口冒烟：通过（无数据库配置时 `/healthz`、`/readyz` 返回 200）
+- 接口冒烟：Phase 1.1 验证仍有效
 - 优雅关闭：代码已实现；Windows Git Bash 下发送 SIGTERM/SIGINT 未能触发 Go 信号处理，未在本机确认
 
 ## 技术问题
@@ -71,4 +81,4 @@
 
 ## 下一步
 
-- Phase 1.4：定义统一 Tool 接口与 ToolRegistry，实现 Mock Tool。
+- 阶段二 Phase 2.1：定义工作流 YAML Schema，实现解析与校验。

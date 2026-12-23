@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现 **Phase 1.1：项目初始化**、**Phase 1.2：数据模型定义**，以及 Phase 1.3 的 Migration、数据库连接池、Workflow Repository 和优雅关闭。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现 **Phase 1.1：项目初始化**、**Phase 1.2：数据模型定义**、**Phase 1.3：数据库**，以及 **Phase 1.4：统一工具接口**。
 
 ## 当前能力
 
@@ -12,11 +12,12 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
   - `GET /healthz`
   - `GET /readyz`
 - 数据模型：`Workflow`、`WorkflowRun`、`Step`、`StepRun`，以及共享状态枚举和 JSON 序列化规则
-- PostgreSQL 连接池与 Migration 命令
-- `WorkflowRepository` 的 CRUD 操作
+- PostgreSQL 连接池、Migration 命令与三个实体的 Repository CRUD
+- 统一 `Tool` 接口、`ToolRegistry`、可选参数校验、执行超时与 `ToolError` 统一错误结构
+- 可配置的 Mock Tool（用于测试）
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含工作流引擎、工具注册、Kubernetes / Prometheus / Jenkins 集成。
+当前仓库不包含工作流引擎、Kubernetes / Prometheus / Jenkins 集成，也未将工具注册到 HTTP 服务。
 
 ## 环境要求
 
@@ -79,6 +80,25 @@ Migration 文件位于 `migrations/`，当前包含 `workflows`、`workflow_runs
 
 `Create` 要求调用方提供实体 ID，本阶段不实现 ID 生成。未找到记录返回 `repository.ErrNotFound`。
 
+## 工具接口
+
+Phase 1.4 定义了统一工具接口与注册器（位于 `internal/tools`）：
+
+```go
+type Tool interface {
+    Name() string
+    Description() string
+    Execute(ctx context.Context, input map[string]any) (map[string]any, error)
+}
+```
+
+- `ToolRegistry`：提供 `Register`、`Get`、`Names`、`Execute`；`Execute` 依次完成查找、参数校验、超时控制与调用。
+- 可选接口 `InputValidator`（`ValidateInput`）：实现它的工具会在执行前校验输入。
+- 统一错误 `ToolError`：包含 `Category`（`invalid_input` / `not_found` / `timeout` / `execution` / `internal`）、工具名、消息与底层错误；支持 `errors.Is` 判断 `ErrToolNotFound`、`ErrInvalidInput`、`ErrTimeout`。
+- `internal/tools/mock`：可配置输出、错误、延迟和必填参数的 Mock Tool，仅用于测试。
+
+目前工具尚未注册到 HTTP 服务，也未接入真实 K8s / Prometheus / Jenkins。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -139,7 +159,9 @@ opsflow/
 │   ├── config/
 │   ├── database/
 │   ├── model/
-│   └── repository/
+│   ├── repository/
+│   └── tools/
+│       └── mock/
 ├── configs/
 ├── docs/
 ├── migrations/
@@ -153,4 +175,5 @@ opsflow/
 - `/readyz` 当前不检查数据库连接状态。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
-- 尚未实现工作流 API、ID 生成、Tool 接口和任务执行。
+- 尚未实现工作流 API、ID 生成和任务执行。
+- 工具接口仅通过测试验证，尚未注册到 HTTP 服务或接入真实基础设施。
