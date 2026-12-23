@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现 **Phase 1.1：项目初始化**、**Phase 1.2：数据模型定义**、**Phase 1.3：数据库**，以及 **Phase 1.4：统一工具接口**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1：工作流 YAML 定义**。
 
 ## 当前能力
 
@@ -15,9 +15,10 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - PostgreSQL 连接池、Migration 命令与三个实体的 Repository CRUD
 - 统一 `Tool` 接口、`ToolRegistry`、可选参数校验、执行超时与 `ToolError` 统一错误结构
 - 可配置的 Mock Tool（用于测试）
+- 工作流 YAML Schema 解析、字段与工具名称校验、顺序步骤模型转换
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含工作流引擎、Kubernetes / Prometheus / Jenkins 集成，也未将工具注册到 HTTP 服务。
+当前仓库不包含执行引擎、Worker、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
 
 ## 环境要求
 
@@ -99,6 +100,28 @@ type Tool interface {
 
 目前工具尚未注册到 HTTP 服务，也未接入真实 K8s / Prometheus / Jenkins。
 
+## 工作流定义
+
+Phase 2.1 在 `internal/workflow` 定义了顺序工作流的 YAML Schema，示例见 [examples/deployment-check.yaml](examples/deployment-check.yaml)：
+
+```yaml
+name: deployment-check
+steps:
+  - id: check-pods
+    tool: kubernetes.pod_status
+    timeout: 30s
+  - id: check-metrics
+    tool: prometheus.query
+    timeout: 30s
+  - id: evaluate
+    tool: workflow.evaluate
+    timeout: 10s
+```
+
+- 步骤字段：`id`（必填且唯一）、`name`、`tool`（`<namespace>.<name>` 小写格式）、`config`（可选对象）、`retry`（默认 0）、`timeout`（必填，如 `30s`）。
+- 步骤按 YAML 列表顺序执行；第一版不支持 DAG 或条件分支。
+- `Parse` / `ParseFile` 拒绝未知字段，并汇总所有校验错误；`ValidateTools` 可额外校验工具是否已注册；`ToModel` 转换为 `model.Workflow`。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -160,10 +183,12 @@ opsflow/
 │   ├── database/
 │   ├── model/
 │   ├── repository/
-│   └── tools/
-│       └── mock/
+│   ├── tools/
+│   │   └── mock/
+│   └── workflow/
 ├── configs/
 ├── docs/
+├── examples/
 ├── migrations/
 ├── Makefile
 ├── go.mod
@@ -175,5 +200,5 @@ opsflow/
 - `/readyz` 当前不检查数据库连接状态。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
-- 尚未实现工作流 API、ID 生成和任务执行。
-- 工具接口仅通过测试验证，尚未注册到 HTTP 服务或接入真实基础设施。
+- 尚未实现工作流执行引擎、Worker、API、ID 生成和任务执行。
+- 工具接口与工作流 Schema 仅通过测试验证，尚未注册到 HTTP 服务或接入真实基础设施。

@@ -2,10 +2,10 @@
 
 ## 当前进度
 
-- 当前阶段：阶段一 工程初始化
-- 当前任务：Phase 1.4 工具接口（已完成）
+- 当前阶段：阶段二 工作流引擎
+- 当前任务：Phase 2.1 工作流定义（已完成）
 - 最后完成日期：2026-12-23
-- Git Commit：391c8695a798bea1a1c62ce70756eb883df38a2c
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -54,13 +54,22 @@
 - [x] 实现 `internal/tools/mock` 可配置 Mock Tool
 - [x] 编写 Registry 与 Mock Tool 单元测试
 
+### Phase 2.1 工作流定义
+
+- [x] 定义 `Definition` / `StepSpec` YAML Schema
+- [x] 为 `model.Duration` 追加 `UnmarshalYAML` / `MarshalYAML`
+- [x] 实现 `Parse` / `ParseFile`（严格字段、汇总校验错误）
+- [x] 实现字段校验、工具名称格式校验、步骤顺序与唯一 ID 校验
+- [x] 实现 `ValidateTools`（对接 ToolRegistry）与 `ToModel`
+- [x] 编写三步骤示例 `examples/deployment-check.yaml` 与解析测试
+
 ## 进行中
 
 - [ ] 无
 
 ## 未完成
 
-- [ ] 工作流 API
+- [ ] 执行引擎、Worker 与工作流 API
 - [ ] ID 生成逻辑
 - [ ] `/readyz` 数据库健康检查
 - [ ] 真实 PostgreSQL 上的集成测试执行
@@ -68,7 +77,7 @@
 
 ## 测试结果
 
-- 单元测试：通过（`go test ./...`；`internal/tools` 9 个测试、`internal/tools/mock` 4 个测试全部通过）
+- 单元测试：通过（`go test ./...`；`internal/workflow` 6 个测试（含 12 个非法用例）全部通过；其余包测试通过）
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：Phase 1.1 验证仍有效
@@ -81,4 +90,4 @@
 
 ## 下一步
 
-- 阶段二 Phase 2.1：定义工作流 YAML Schema，实现解析与校验。
+- Phase 2.2：实现 WorkflowExecutor / StepExecutor，顺序执行与状态更新。

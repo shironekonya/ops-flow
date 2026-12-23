@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Duration is a timeout serialized as a Go duration string such as "30s".
@@ -27,6 +29,27 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 	}
 	if parsed <= 0 {
 		return fmt.Errorf("duration %q must be greater than zero", raw)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+// MarshalYAML writes the duration as a string such as "30s".
+func (d Duration) MarshalYAML() (any, error) {
+	return time.Duration(d).String(), nil
+}
+
+// UnmarshalYAML parses a duration string and rejects non-positive durations.
+func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+		return fmt.Errorf("duration must be a string at line %d", value.Line)
+	}
+	parsed, err := time.ParseDuration(value.Value)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q at line %d: %w", value.Value, value.Line, err)
+	}
+	if parsed <= 0 {
+		return fmt.Errorf("duration %q at line %d must be greater than zero", value.Value, value.Line)
 	}
 	*d = Duration(parsed)
 	return nil
