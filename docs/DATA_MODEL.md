@@ -70,11 +70,15 @@
 
 ### workflow_runs
 
+`steps` 与 `input` 由 `000002_add_workflow_run_payload.sql` 追加，保存提交时的执行快照，用于 Worker 启动恢复。
+
 | 列 | 类型 | 约束 |
 | --- | --- | --- |
 | id | TEXT | PRIMARY KEY |
 | workflow_id | TEXT | NOT NULL, REFERENCES workflows(id) |
 | status | TEXT | NOT NULL |
+| steps | JSONB | NULL |
+| input | JSONB | NULL |
 | started_at | TIMESTAMPTZ | NULL |
 | finished_at | TIMESTAMPTZ | NULL |
 | created_at | TIMESTAMPTZ | NOT NULL |

@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1：工作流 YAML 定义** 与 **Phase 2.2：WorkflowExecutor 顺序执行引擎**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1～2.3**（工作流 YAML 定义、顺序执行引擎、异步 Worker）。
 
 ## 当前能力
 
@@ -17,9 +17,10 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - 可配置的 Mock Tool（用于测试）
 - 工作流 YAML Schema 解析、字段与工具名称校验、顺序步骤模型转换
 - `WorkflowExecutor` / `StepExecutor`：顺序执行、状态更新、输入输出传递、执行记录持久化、上下文取消与超时控制
+- `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复与优雅停机
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含 Worker、重试与失败策略、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
+当前仓库不包含重试与失败策略、工作流 API、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
 
 ## 环境要求
 
@@ -72,7 +73,7 @@ Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、
 OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=disable' make migrate
 ```
 
-Migration 文件位于 `migrations/`，当前包含 `workflows`、`workflow_runs`、`step_runs` 三张表。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+Migration 文件位于 `migrations/`，当前包含 `workflows`、`workflow_runs`、`step_runs` 三张表，以及 `workflow_runs` 的执行载荷列（`steps`、`input`）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
 
 三个 Repository 均提供基础 CRUD：
 
@@ -134,7 +135,19 @@ Phase 2.2 在 `internal/executor` 实现了顺序工作流执行引擎：
   - 某步失败即终止后续步骤；`ctx` 取消标记 `CANCELLED`，超时/工具错误标记 `FAILED`。
 - 持久化依赖 `WorkflowRunStore` / `StepRunStore` 两个窄接口，现有 `*repository.*Repository` 直接满足。
 
-目前仅通过内存存储单元测试验证，尚未接入 Worker 或真实数据库运行。
+目前仅通过内存存储单元测试验证，尚未接入真实数据库运行。
+
+## Worker
+
+Phase 2.3 在 `internal/worker` 实现了异步 Worker：
+
+- `Submit(ctx, SubmitRequest{WorkflowID, Steps, Input, RunID?})` 将 `PENDING` run 及其步骤/输入快照持久化后立即返回 Run ID，不等待执行。
+- 固定数量的消费者 goroutine 从带缓冲 channel 消费 Run ID（Channel 仅作进程内通知，任务状态保存在数据库）。
+- `Status(ctx, runID)` 查询持久化状态；重复提交同一 Run ID 返回 `ErrDuplicateRun`。
+- `Start(ctx)` 启动恢复：重新入队 `PENDING` run，把上次进程崩溃遗留的 `RUNNING` run 标记为 `FAILED`（不自动重跑）。
+- `Stop(ctx)` 取消在途执行并等待消费者退出，停机后拒绝新提交。
+
+尚未接线到 `cmd/server` 或 HTTP 接口（Phase 2.5）。
 
 ## 配置
 
@@ -200,6 +213,7 @@ opsflow/
 │   ├── repository/
 │   ├── tools/
 │   │   └── mock/
+│   ├── worker/
 │   └── workflow/
 ├── configs/
 ├── docs/
@@ -215,5 +229,6 @@ opsflow/
 - `/readyz` 当前不检查数据库连接状态。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
-- 尚未实现 Worker、重试与失败策略、工作流 API、ID 生成和任务提交。
-- 执行引擎、工具接口与工作流 Schema 仅通过测试验证，尚未注册到 HTTP 服务或接入真实数据库运行。
+- 尚未实现重试与失败策略、工作流 HTTP API、ID 持久化生成器。
+- Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
+- 执行引擎、Worker、工具接口与工作流 Schema 仅通过内存存储单元测试验证，尚未注册到 HTTP 服务或接入真实数据库运行。

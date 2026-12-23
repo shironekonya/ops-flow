@@ -81,12 +81,36 @@ func (e *WorkflowExecutor) Execute(ctx context.Context, req ExecuteRequest) erro
 		return fmt.Errorf("create workflow run %q: %w", req.RunID, err)
 	}
 
-	currentInput := copyMap(req.Input)
-	for _, step := range req.Steps {
+	return e.executeSteps(ctx, run, req.Steps, req.Input)
+}
+
+// ExecuteExisting runs an already-persisted PENDING workflow run (typically
+// submitted by the Worker) using the supplied steps snapshot. It transitions
+// the run to RUNNING before executing and persists the terminal status.
+func (e *WorkflowExecutor) ExecuteExisting(ctx context.Context, run *model.WorkflowRun, steps []model.Step) error {
+	if run == nil {
+		return errors.New("workflow run is nil")
+	}
+	if len(steps) == 0 {
+		return errors.New("Steps must not be empty")
+	}
+
+	now := time.Now().UTC()
+	run.Status = model.StatusRunning
+	run.StartedAt = &now
+	if err := e.runStore.Update(ctx, run); err != nil {
+		return fmt.Errorf("update workflow run %q to running: %w", run.ID, err)
+	}
+	return e.executeSteps(ctx, run, steps, run.Input)
+}
+
+func (e *WorkflowExecutor) executeSteps(ctx context.Context, run *model.WorkflowRun, steps []model.Step, input map[string]any) error {
+	currentInput := copyMap(input)
+	for _, step := range steps {
 		stepInput := mergeInput(currentInput, step.Config)
 		stepRun := &model.StepRun{
-			ID:     stepRunID(req.RunID, step.ID),
-			RunID:  req.RunID,
+			ID:     stepRunID(run.ID, step.ID),
+			RunID:  run.ID,
 			StepID: step.ID,
 			Status: model.StatusPending,
 			Input:  model.JSONObject(stepInput),
@@ -126,7 +150,7 @@ func (e *WorkflowExecutor) Execute(ctx context.Context, req ExecuteRequest) erro
 	run.Status = model.StatusSuccess
 	run.FinishedAt = &finished
 	if err := e.runStore.Update(ctx, run); err != nil {
-		return fmt.Errorf("update workflow run %q to success: %w", req.RunID, err)
+		return fmt.Errorf("update workflow run %q to success: %w", run.ID, err)
 	}
 	return nil
 }

@@ -21,10 +21,14 @@ func (Workflow) TableName() string { return "workflows" }
 
 // WorkflowRun is one execution of a Workflow.
 // WorkflowID associates the run with its Workflow definition.
+// Steps and Input are a snapshot of the execution payload so a queued run can
+// be recovered after a process restart without relying on in-memory channels.
 type WorkflowRun struct {
 	ID         string     `gorm:"column:id;primaryKey;type:text" json:"id"`
 	WorkflowID string     `gorm:"column:workflow_id;type:text;not null" json:"workflow_id"`
 	Status     Status     `gorm:"column:status;type:text;not null" json:"status"`
+	Steps      []Step     `gorm:"column:steps;type:jsonb;serializer:json" json:"steps"`
+	Input      JSONObject `gorm:"column:input;type:jsonb;serializer:json" json:"input"`
 	StartedAt  *time.Time `gorm:"column:started_at;type:timestamptz" json:"started_at"`
 	FinishedAt *time.Time `gorm:"column:finished_at;type:timestamptz" json:"finished_at"`
 	CreatedAt  time.Time  `gorm:"column:created_at;type:timestamptz;not null" json:"created_at"`

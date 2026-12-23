@@ -80,6 +80,23 @@ func (r *WorkflowRunRepository) ListByWorkflowID(ctx context.Context, workflowID
 	return runs, nil
 }
 
+// ListByStatus returns all runs with the given status, ordered by creation time.
+func (r *WorkflowRunRepository) ListByStatus(ctx context.Context, status model.Status) ([]model.WorkflowRun, error) {
+	if !status.IsValid() {
+		return nil, fmt.Errorf("invalid status %q", status)
+	}
+
+	var runs []model.WorkflowRun
+	err := r.db.WithContext(ctx).
+		Where("status = ?", status).
+		Order("created_at ASC").
+		Find(&runs).Error
+	if err != nil {
+		return nil, fmt.Errorf("list workflow runs with status %q: %w", status, err)
+	}
+	return runs, nil
+}
+
 // Update replaces the mutable fields of a workflow run.
 func (r *WorkflowRunRepository) Update(ctx context.Context, run *model.WorkflowRun) error {
 	if run == nil {
