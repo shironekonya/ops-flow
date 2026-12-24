@@ -21,9 +21,10 @@ const (
 
 // Config is the root configuration for OpsFlow.
 type Config struct {
-	Server   ServerConfig   `yaml:"server"`
-	Log      LogConfig      `yaml:"log"`
-	Database DatabaseConfig `yaml:"database"`
+	Server     ServerConfig     `yaml:"server"`
+	Log        LogConfig        `yaml:"log"`
+	Database   DatabaseConfig   `yaml:"database"`
+	Kubernetes KubernetesConfig `yaml:"kubernetes"`
 }
 
 // ServerConfig contains HTTP server settings.
@@ -50,6 +51,15 @@ type DatabaseConfig struct {
 	ConnMaxLifetimeSeconds int    `yaml:"conn_max_lifetime_seconds"`
 }
 
+// KubernetesConfig contains Kubernetes client settings.
+// Tools are registered only when Enabled is true.
+type KubernetesConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	Kubeconfig     string `yaml:"kubeconfig"`
+	Namespace      string `yaml:"namespace"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
 // Default returns the built-in baseline configuration.
 func Default() Config {
 	return Config{
@@ -69,6 +79,12 @@ func Default() Config {
 			MaxOpenConns:           10,
 			MaxIdleConns:           5,
 			ConnMaxLifetimeSeconds: 300,
+		},
+		Kubernetes: KubernetesConfig{
+			Enabled:        false,
+			Kubeconfig:     "",
+			Namespace:      "",
+			TimeoutSeconds: 10,
 		},
 	}
 }
@@ -138,6 +154,16 @@ func applyEnv(cfg *Config) error {
 		{"OPSFLOW_DATABASE_CONN_MAX_LIFETIME_SECONDS", func(v string) error {
 			return setPositiveIntField(&cfg.Database.ConnMaxLifetimeSeconds, "conn_max_lifetime_seconds", v)
 		}},
+		{"OPSFLOW_KUBERNETES_ENABLED", func(v string) error { return setBoolField(&cfg.Kubernetes.Enabled, "kubernetes.enabled", v) }},
+		{"OPSFLOW_KUBERNETES_KUBECONFIG", func(v string) error {
+			return setStringAllowEmpty(&cfg.Kubernetes.Kubeconfig, "kubernetes.kubeconfig", v)
+		}},
+		{"OPSFLOW_KUBERNETES_NAMESPACE", func(v string) error {
+			return setStringAllowEmpty(&cfg.Kubernetes.Namespace, "kubernetes.namespace", v)
+		}},
+		{"OPSFLOW_KUBERNETES_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Kubernetes.TimeoutSeconds, "kubernetes.timeout_seconds", v)
+		}},
 	}
 
 	for _, override := range overrides {
@@ -163,6 +189,15 @@ func setStringField(dst *string, field, value string) error {
 
 func setStringAllowEmpty(dst *string, field, value string) error {
 	*dst = strings.TrimSpace(value)
+	return nil
+}
+
+func setBoolField(dst *bool, field, value string) error {
+	v, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return fmt.Errorf("%s must be a boolean: %w", field, err)
+	}
+	*dst = v
 	return nil
 }
 
@@ -209,6 +244,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Database.ConnMaxLifetimeSeconds <= 0 {
 		return errors.New("database.conn_max_lifetime_seconds must be greater than zero")
+	}
+	if c.Kubernetes.TimeoutSeconds <= 0 {
+		return errors.New("kubernetes.timeout_seconds must be greater than zero")
 	}
 
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))

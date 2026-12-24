@@ -187,3 +187,65 @@ server:
 		t.Errorf("Database.DSN = %q, want empty", cfg.Database.DSN)
 	}
 }
+
+func TestKubernetesDefaultsAndOverrides(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Kubernetes.Enabled || cfg.Kubernetes.TimeoutSeconds != 10 || cfg.Kubernetes.Kubeconfig != "" || cfg.Kubernetes.Namespace != "" {
+		t.Errorf("unexpected kubernetes defaults: %#v", cfg.Kubernetes)
+	}
+
+	path = writeConfig(t, `
+server:
+  addr: ":8080"
+kubernetes:
+  enabled: true
+  kubeconfig: /tmp/kubeconfig
+  namespace: ops
+  timeout_seconds: 3
+`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Kubernetes.Enabled || cfg.Kubernetes.Kubeconfig != "/tmp/kubeconfig" || cfg.Kubernetes.Namespace != "ops" || cfg.Kubernetes.TimeoutSeconds != 3 {
+		t.Errorf("unexpected kubernetes config: %#v", cfg.Kubernetes)
+	}
+
+	t.Setenv("OPSFLOW_KUBERNETES_ENABLED", "false")
+	t.Setenv("OPSFLOW_KUBERNETES_NAMESPACE", "prod")
+	t.Setenv("OPSFLOW_KUBERNETES_TIMEOUT_SECONDS", "20")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.Kubernetes.Enabled || cfg.Kubernetes.Namespace != "prod" || cfg.Kubernetes.TimeoutSeconds != 20 {
+		t.Errorf("unexpected kubernetes overrides: %#v", cfg.Kubernetes)
+	}
+}
+
+func TestKubernetesInvalidConfig(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+kubernetes:
+  timeout_seconds: 0
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "kubernetes.timeout_seconds") {
+		t.Errorf("Load() error = %v, want kubernetes.timeout_seconds error", err)
+	}
+	t.Setenv("OPSFLOW_KUBERNETES_ENABLED", "notabool")
+	path = writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "OPSFLOW_KUBERNETES_ENABLED") {
+		t.Errorf("Load() error = %v, want OPSFLOW_KUBERNETES_ENABLED error", err)
+	}
+}

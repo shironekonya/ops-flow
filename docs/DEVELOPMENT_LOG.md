@@ -2,10 +2,10 @@
 
 ## 当前进度
 
-- 当前阶段：阶段二 工作流引擎
-- 当前任务：Phase 2.5 工作流 API（已完成）
+- 当前阶段：阶段三 运维工具集成
+- 当前任务：Phase 3.1 Kubernetes 接入（已完成）
 - 最后完成日期：2026-12-24
-- Git Commit：0eb5db4c42b304bbe2a54b4b83ef0a3f7b65db5c
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -102,6 +102,15 @@
 - [x] 编写端到端 HTTP 测试（创建→执行→查询 run/steps→取消）、参数校验/404/405/409/503 测试
 - [x] 真实服务冒烟：无 DB 时 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
 
+### Phase 3.1 Kubernetes 接入
+
+- [x] 引入 `k8s.io/client-go` / `api` / `apimachinery` v0.31.4，固定间接依赖，维持 `go 1.22.0`
+- [x] 新增 `internal/k8sclient`：kubeconfig / 默认发现 / in-cluster 初始化、默认 namespace（取 kubeconfig 上下文）、请求超时、统一 `ToolError` 错误映射，支持注入 `kubernetes.Interface`
+- [x] 新增 `internal/tools/kubernetes`：4 个只读工具 `deployment_status`（含关联 ReplicaSet）、`pod_status`、`pod_events`、`rollout_status`，统一 snake_case 返回与输入校验，`RegisterAll` 注册
+- [x] 扩展 `config.KubernetesConfig`（enabled / kubeconfig / namespace / timeout_seconds）与 `OPSFLOW_KUBERNETES_*` 覆盖
+- [x] `cmd/server` 在 `kubernetes.enabled: true` 时初始化客户端并注册工具，失败则启动报错退出
+- [x] 编写 fake clientset 测试（客户端初始化、错误分类、4 个工具正常输出、参数校验、namespace 覆盖、不存在/权限/超时）
+
 ## 进行中
 
 - [ ] 无
@@ -111,7 +120,8 @@
 - [ ] 持久化 ID 生成（当前 Workflow ID / Run ID 均由 crypto/rand 生成）
 - [ ] `/readyz` 数据库健康检查
 - [ ] 真实 PostgreSQL 上的集成测试执行
-- [ ] 将工具注册到 HTTP 服务并接入真实基础设施
+- [ ] 在真实 K3s 集群验证 Kubernetes 工具（本机无 kubeconfig / kubectl / k3s）
+- [ ] 接入 Prometheus / Jenkins 工具
 
 ## 测试结果
 
@@ -121,6 +131,9 @@
   - `internal/model`：新增 `TestFailurePolicyJSON`；`TestDurationJSON` 更新为零值合法
   - `internal/workflow`：新增 3 个失败处理字段测试（含 3 个非法用例）
   - `internal/api/router`：新增 4 个端到端 HTTP 测试（生命周期、取消、参数校验与错误码、无 DB 503），全部通过
+  - `internal/config`：新增 `TestKubernetesDefaultsAndOverrides`、`TestKubernetesInvalidConfig`
+  - `internal/k8sclient`：6 个测试（kubeconfig 加载、默认值、错误分类 7 子用例、fake reactor）
+  - `internal/tools/kubernetes`：7 个测试（注册、4 个工具输出、输入校验、权限/不存在/超时分类）
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -134,7 +147,8 @@
 - `model.Duration` 由"必须为正"调整为"非负"，属于为支持 `retry_interval` / `max_execution_time` 零值而做的行为变更；`timeout` 的正数约束仍在 `workflow.Validate` 中。
 - `ApplyMigrations` 只执行 `*.up.sql`；Phase 2.3 追加的 `000002` 与 Phase 2.4 的 `000003` 原文件名均缺少 `.up` 后缀，Phase 2.4 已统一命名修复，未改动执行器代码。真实数据库上的 Migration 应用仍未验证（无 DSN）。
 - `405 Method Not Allowed` 由 Go 1.22 `http.ServeMux` 生成（纯文本），其余错误统一为 JSON `{"error":"..."}`。
+- 本机无 kubeconfig / kubectl / k3s 且 6443 未监听，Phase 3.1 使用 client-go `fake` clientset 验证，未做真实 K3s 集群读取。
 
 ## 下一步
 
-- Phase 3.1：接入 Kubernetes（client-go），实现 Deployment / Pod / Events / ReplicaSet 查询与异常状态识别。
+- Phase 3.2：Kubernetes 故障识别（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、AvailableReplicas 不足等）。

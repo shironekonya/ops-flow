@@ -14,3 +14,9 @@ database:
   max_open_conns: 10
   max_idle_conns: 5
   conn_max_lifetime_seconds: 300
+
+kubernetes:
+  enabled: false
+  kubeconfig: ""
+  namespace: ""
+  timeout_seconds: 10
