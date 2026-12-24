@@ -5,7 +5,7 @@
 - 当前阶段：阶段二 工作流引擎
 - 当前任务：Phase 2.5 工作流 API（已完成）
 - 最后完成日期：2026-12-24
-- Git Commit：待提交后填写
+- Git Commit：0eb5db4c42b304bbe2a54b4b83ef0a3f7b65db5c
 
 ## 已完成
 
