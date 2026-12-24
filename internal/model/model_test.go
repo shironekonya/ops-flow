@@ -102,7 +102,16 @@ func TestDurationJSON(t *testing.T) {
 		t.Errorf("duration JSON = %s, want %q", data, `"30s"`)
 	}
 
-	for _, invalid := range []string{`"abc"`, `30`, `"0s"`, `"-1s"`} {
+	// Zero is valid for optional durations such as retry_interval.
+	var zero Duration
+	if err := json.Unmarshal([]byte(`"0s"`), &zero); err != nil {
+		t.Fatalf("unmarshal zero duration: %v", err)
+	}
+	if time.Duration(zero) != 0 {
+		t.Errorf("zero duration = %v, want 0s", time.Duration(zero))
+	}
+
+	for _, invalid := range []string{`"abc"`, `30`, `"-1s"`} {
 		var value Duration
 		if err := json.Unmarshal([]byte(invalid), &value); err == nil {
 			t.Errorf("unmarshal %s: got nil error, want error", invalid)
@@ -240,5 +249,33 @@ func TestStatusSQLValueAndScan(t *testing.T) {
 	}
 	if err := status.Scan(123); err == nil {
 		t.Error("Scan(int): got nil error, want error")
+	}
+}
+
+func TestFailurePolicyJSON(t *testing.T) {
+	for _, policy := range []FailurePolicy{"", FailurePolicyFail, FailurePolicySkip} {
+		data, err := json.Marshal(policy)
+		if err != nil {
+			t.Fatalf("Marshal(%q): %v", policy, err)
+		}
+		var got FailurePolicy
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", data, err)
+		}
+		if got != policy {
+			t.Errorf("round trip = %q, want %q", got, policy)
+		}
+	}
+	for _, invalid := range []string{`"ignore"`, `123`, `{}`} {
+		var policy FailurePolicy
+		if err := json.Unmarshal([]byte(invalid), &policy); err == nil {
+			t.Errorf("Unmarshal(%s): got nil error, want error", invalid)
+		}
+	}
+	if _, err := FailurePolicy("ignore").MarshalJSON(); err == nil {
+		t.Error("Marshal(invalid policy): got nil error, want error")
+	}
+	if FailurePolicySkip.IsValid() != true || FailurePolicy("ignore").IsValid() != false {
+		t.Error("IsValid() returned unexpected result")
 	}
 }

@@ -1,15 +1,22 @@
 name: deployment-check
 description: Check deployment status and metrics after a release
+max_execution_time: 2m
 
 steps:
   - id: check-pods
     tool: kubernetes.pod_status
     timeout: 30s
+    retry: 2
+    retry_interval: 1s
+    on_failure: fail
 
   - id: check-metrics
     tool: prometheus.query
     timeout: 30s
+    retry: 1
+    retry_interval: 500ms
 
   - id: evaluate
     tool: workflow.evaluate
     timeout: 10s
+    on_failure: skip

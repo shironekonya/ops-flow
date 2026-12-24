@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1～2.3**（工作流 YAML 定义、顺序执行引擎、异步 Worker）。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1～2.4**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理）。
 
 ## 当前能力
 
@@ -17,10 +17,11 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - 可配置的 Mock Tool（用于测试）
 - 工作流 YAML Schema 解析、字段与工具名称校验、顺序步骤模型转换
 - `WorkflowExecutor` / `StepExecutor`：顺序执行、状态更新、输入输出传递、执行记录持久化、上下文取消与超时控制
-- `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复与优雅停机
+- `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复、单任务取消与优雅停机
+- 失败处理：可配置重试与重试间隔、工作流最大执行时间、失败终止 / 失败跳过、业务与系统错误区分、取消执行
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含重试与失败策略、工作流 API、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
+当前仓库不包含工作流 API、审批与回滚、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
 
 ## 环境要求
 
@@ -73,7 +74,7 @@ Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、
 OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=disable' make migrate
 ```
 
-Migration 文件位于 `migrations/`，当前包含 `workflows`、`workflow_runs`、`step_runs` 三张表，以及 `workflow_runs` 的执行载荷列（`steps`、`input`）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+Migration 文件位于 `migrations/`，按顺序为 `000001`（三张基础表）、`000002`（`workflow_runs` 的执行载荷列 `steps`、`input`）、`000003`（`workflow_runs.max_execution_time`、`step_runs.attempts`）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
 
 三个 Repository 均提供基础 CRUD：
 
@@ -108,19 +109,25 @@ Phase 2.1 在 `internal/workflow` 定义了顺序工作流的 YAML Schema，示�
 
 ```yaml
 name: deployment-check
+max_execution_time: 2m
 steps:
   - id: check-pods
     tool: kubernetes.pod_status
     timeout: 30s
+    retry: 2
+    retry_interval: 1s
+    on_failure: fail
   - id: check-metrics
     tool: prometheus.query
     timeout: 30s
   - id: evaluate
     tool: workflow.evaluate
     timeout: 10s
+    on_failure: skip
 ```
 
-- 步骤字段：`id`（必填且唯一）、`name`、`tool`（`<namespace>.<name>` 小写格式）、`config`（可选对象）、`retry`（默认 0）、`timeout`（必填，如 `30s`）。
+- 顶层字段：`name`（必填）、`description`、`version`、`max_execution_time`（可选，整条工作流的执行上限，如 `2m`）。
+- 步骤字段：`id`（必填且唯一）、`name`、`tool`（`<namespace>.<name>` 小写格式）、`config`（可选对象）、`retry`（默认 0）、`retry_interval`（默认 0）、`on_failure`（`fail` 默认 / `skip`）、`timeout`（必填，如 `30s`）。
 - 步骤按 YAML 列表顺序执行；第一版不支持 DAG 或条件分支。
 - `Parse` / `ParseFile` 拒绝未知字段，并汇总所有校验错误；`ValidateTools` 可额外校验工具是否已注册；`ToModel` 转换为 `model.Workflow`。
 
@@ -128,22 +135,34 @@ steps:
 
 Phase 2.2 在 `internal/executor` 实现了顺序工作流执行引擎：
 
-- `StepExecutor`：通过 `ToolRegistry` 执行单个步骤，叠加 `step.Timeout` 做超时控制。
-- `WorkflowExecutor`：接收 `ExecuteRequest{RunID, WorkflowID, Steps, Input}`，按步骤顺序执行：
+- `StepExecutor`：通过 `ToolRegistry` 执行单个步骤，每次尝试叠加 `step.Timeout`；系统错误按 `retry` / `retry_interval` 重试，返回实际尝试次数。
+- `WorkflowExecutor`：接收 `ExecuteRequest{RunID, WorkflowID, Steps, Input, MaxExecutionTime}`，按步骤顺序执行：
   - 每步输入 = 上一步输出与该步 `Config` 的合并（冲突时 `Config` 覆盖）；
-  - 创建并更新 `WorkflowRun` 与每个 `StepRun` 的状态（`PENDING` → `RUNNING` → `SUCCESS` / `FAILED` / `CANCELLED`）；
-  - 某步失败即终止后续步骤；`ctx` 取消标记 `CANCELLED`，超时/工具错误标记 `FAILED`。
+  - 创建并更新 `WorkflowRun` 与每个 `StepRun` 的状态（`PENDING` → `RUNNING` → `SUCCESS` / `FAILED` / `CANCELLED`），并记录 `attempts`；
+  - `on_failure: fail`（默认）终止后续步骤；`on_failure: skip` 记录失败后继续，整条 run 最终仍为 `FAILED`；
+  - `ctx` 取消始终终止执行并标记 `CANCELLED`；超时/工具错误标记 `FAILED`。
 - 持久化依赖 `WorkflowRunStore` / `StepRunStore` 两个窄接口，现有 `*repository.*Repository` 直接满足。
 
 目前仅通过内存存储单元测试验证，尚未接入真实数据库运行。
+
+## 失败处理
+
+Phase 2.4 在 `internal/executor` 与 `internal/worker` 实现失败处理：
+
+- **错误分类**：`ClassifyError` 映射为 `business` / `system` / `cancelled`。`invalid_input`、`not_found`、`execution` 属于业务错误（确定性失败，不重试）；`timeout`、`internal` 属于系统错误（可重试）；无法判定的错误保守归为业务错误，避免重复执行副作用。`StepFailure` 支持 `errors.Is` 判断 `ErrBusinessFailure` / `ErrSystemFailure` / `ErrCancelledFailure`。
+- **重试**：总尝试次数 = `retry + 1`；每次尝试独立叠加步骤超时，重试间隔可被 ctx 取消。`StepRun.Attempts` 记录实际尝试次数。
+- **最大执行时间**：`max_execution_time` 为整条 run 叠加 deadline（覆盖所有步骤、重试与重试间隔）；`0` 表示不设额外上限。
+- **取消执行**：`Worker.Cancel(ctx, runID)` 取消执行中的 run（executor 持久化 `CANCELLED`），或把排队中的 `PENDING` run 直接标记为 `CANCELLED`；终态任务返回 `ErrRunNotCancellable`。
+
+失败策略不做指数退避，也不实现审批与回滚。
 
 ## Worker
 
 Phase 2.3 在 `internal/worker` 实现了异步 Worker：
 
-- `Submit(ctx, SubmitRequest{WorkflowID, Steps, Input, RunID?})` 将 `PENDING` run 及其步骤/输入快照持久化后立即返回 Run ID，不等待执行。
+- `Submit(ctx, SubmitRequest{WorkflowID, Steps, Input, MaxExecutionTime, RunID?})` 将 `PENDING` run 及其步骤/输入/最大执行时间快照持久化后立即返回 Run ID，不等待执行。
 - 固定数量的消费者 goroutine 从带缓冲 channel 消费 Run ID（Channel 仅作进程内通知，任务状态保存在数据库）。
-- `Status(ctx, runID)` 查询持久化状态；重复提交同一 Run ID 返回 `ErrDuplicateRun`。
+- `Status(ctx, runID)` 查询持久化状态；`Cancel(ctx, runID)` 取消单个任务；重复提交同一 Run ID 返回 `ErrDuplicateRun`。
 - `Start(ctx)` 启动恢复：重新入队 `PENDING` run，把上次进程崩溃遗留的 `RUNNING` run 标记为 `FAILED`（不自动重跑）。
 - `Stop(ctx)` 取消在途执行并等待消费者退出，停机后拒绝新提交。
 
@@ -229,6 +248,6 @@ opsflow/
 - `/readyz` 当前不检查数据库连接状态。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
-- 尚未实现重试与失败策略、工作流 HTTP API、ID 持久化生成器。
+- 尚未实现工作流 HTTP API（含 HTTP 取消端点）、ID 持久化生成器。
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
 - 执行引擎、Worker、工具接口与工作流 Schema 仅通过内存存储单元测试验证，尚未注册到 HTTP 服务或接入真实数据库运行。

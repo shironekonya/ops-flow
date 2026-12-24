@@ -1,13 +1,14 @@
 # OpsFlow 数据模型
 
-本文件描述 Phase 1.2 定义的数据模型与 JSON 规则，以及 Phase 1.3 落地的表结构。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
+本文件描述 Phase 1.2 定义的数据模型与 JSON 规则、Phase 1.3 落地的表结构，以及 Phase 2.3 / 2.4 追加的执行载荷与失败处理字段。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
 
 ## 类型约定
 
 - 所有实体 ID 均为 `string`，由后续 Repository 分配，本阶段不实现生成逻辑。
 - 时间统一使用 `time.Time`，JSON 格式为 RFC3339；可空时间使用指针，JSON 中显式输出 `null`。
 - `Status` 是字符串枚举，只接受大写值。
-- `Duration` 在 JSON 中表示为 Go duration 字符串，例如 `"30s"`。
+- `Duration` 在 JSON / YAML 中表示为 Go duration 字符串，例如 `"30s"`；允许 `"0s"` 表示可选字段未设置，拒绝负值，"必须为正"由工作流 Schema 对 `timeout` 单独校验。作为独立数据库列时按纳秒存储为 `BIGINT`。
+- `FailurePolicy` 是字符串枚举 `fail`（默认）/ `skip`，空字符串表示使用默认值；JSON 反序列化会拒绝其他取值。
 - `JSONObject` 表示 JSON object；`null` 表示未设置。
 
 ## 状态枚举
@@ -31,27 +32,32 @@
 
 ### Step
 
-字段：`id`、`name`、`type`、`config`、`retry`、`timeout`。
+字段：`id`、`name`、`type`、`config`、`retry`、`retry_interval`、`on_failure`、`timeout`。
 
 - `id` 是工作流内部的逻辑步骤 ID，例如 `check-pods`。
 - `type` 是工具名称，例如 `kubernetes.pod_status`。
 - `config` 是工具参数对象。
-- `retry` 表示重试次数。
-- `timeout` 表示单步超时时间。
+- `retry` 表示额外重试次数（总尝试次数 = `retry + 1`）。
+- `retry_interval` 表示两次尝试之间的等待时间，`0` 表示不等待。
+- `on_failure` 是失败策略：`fail` 终止工作流，`skip` 记录失败后继续下一步（整条 run 最终仍为 `FAILED`）。
+- `timeout` 表示单次尝试的超时时间。
 
 ## WorkflowRun
 
-字段：`id`、`workflow_id`、`status`、`started_at`、`finished_at`、`created_at`。
+字段：`id`、`workflow_id`、`status`、`steps`、`input`、`max_execution_time`、`started_at`、`finished_at`、`created_at`。
 
-`workflow_id` 关联到 `Workflow.id`。
+- `workflow_id` 关联到 `Workflow.id`。
+- `steps` 与 `input` 是提交时的执行快照，供 Worker 启动恢复使用。
+- `max_execution_time` 是整条 run 的执行上限（纳秒），`0` 表示不设额外上限。
 
 ## StepRun
 
-字段：`id`、`run_id`、`step_id`、`status`、`input`、`output`、`error`、`started_at`、`finished_at`。
+字段：`id`、`run_id`、`step_id`、`status`、`input`、`output`、`error`、`attempts`、`started_at`、`finished_at`。
 
 - `run_id` 关联到 `WorkflowRun.id`。
 - `step_id` 关联到 `Workflow.Steps[].id`，这是逻辑引用，不是数据库外键。
 - `error` 为 `null` 表示没有错误。
+- `attempts` 记录该步骤的实际尝试次数（含重试）。
 
 ## 数据库模型（Phase 1.3 实现 Migration）
 
@@ -70,7 +76,7 @@
 
 ### workflow_runs
 
-`steps` 与 `input` 由 `000002_add_workflow_run_payload.sql` 追加，保存提交时的执行快照，用于 Worker 启动恢复。
+`steps` 与 `input` 由 `000002_add_workflow_run_payload.up.sql` 追加，保存提交时的执行快照，用于 Worker 启动恢复；`max_execution_time` 由 `000003_add_failure_handling.up.sql` 追加。
 
 | 列 | 类型 | 约束 |
 | --- | --- | --- |
@@ -79,11 +85,14 @@
 | status | TEXT | NOT NULL |
 | steps | JSONB | NULL |
 | input | JSONB | NULL |
+| max_execution_time | BIGINT | NOT NULL, DEFAULT 0（纳秒） |
 | started_at | TIMESTAMPTZ | NULL |
 | finished_at | TIMESTAMPTZ | NULL |
 | created_at | TIMESTAMPTZ | NOT NULL |
 
 ### step_runs
+
+`attempts` 由 `000003_add_failure_handling.up.sql` 追加。
 
 | 列 | 类型 | 约束 |
 | --- | --- | --- |
@@ -94,6 +103,7 @@
 | input | JSONB | NULL |
 | output | JSONB | NULL |
 | error | TEXT | NULL |
+| attempts | INTEGER | NOT NULL, DEFAULT 0 |
 | started_at | TIMESTAMPTZ | NULL |
 | finished_at | TIMESTAMPTZ | NULL |
 

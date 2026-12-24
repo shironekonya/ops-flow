@@ -421,3 +421,127 @@ func (t *countingTool) Execute(ctx context.Context, input map[string]any) (map[s
 	t.current.Add(-1)
 	return map[string]any{"ok": true}, nil
 }
+
+func TestCancelRunningRun(t *testing.T) {
+	release := make(chan struct{})
+	registry := tools.NewToolRegistry(0)
+	if err := registry.Register(&releaseTool{name: "mock.release", release: release}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	w := newTestWorker(t, worker.Config{Concurrency: 1}, registry, newMemoryRunStore(), newMemoryStepStore())
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop(context.Background())
+
+	runID, err := w.Submit(context.Background(), worker.SubmitRequest{
+		WorkflowID: "wf-1",
+		Steps:      sampleSteps("mock.release"),
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitForStatus(t, w, runID, model.StatusRunning)
+	if err := w.Cancel(context.Background(), runID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	waitForStatus(t, w, runID, model.StatusCancelled)
+	close(release)
+}
+
+func TestCancelQueuedRun(t *testing.T) {
+	release := make(chan struct{})
+	registry := tools.NewToolRegistry(0)
+	if err := registry.Register(&releaseTool{name: "mock.release", release: release}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	stepStore := newMemoryStepStore()
+	w := newTestWorker(t, worker.Config{Concurrency: 1}, registry, newMemoryRunStore(), stepStore)
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop(context.Background())
+
+	first, err := w.Submit(context.Background(), worker.SubmitRequest{
+		WorkflowID: "wf-1",
+		Steps:      sampleSteps("mock.release"),
+	})
+	if err != nil {
+		t.Fatalf("Submit first: %v", err)
+	}
+	waitForStatus(t, w, first, model.StatusRunning)
+
+	queued, err := w.Submit(context.Background(), worker.SubmitRequest{
+		WorkflowID: "wf-1",
+		Steps:      sampleSteps("mock.release"),
+	})
+	if err != nil {
+		t.Fatalf("Submit queued: %v", err)
+	}
+	if err := w.Cancel(context.Background(), queued); err != nil {
+		t.Fatalf("Cancel queued: %v", err)
+	}
+	waitForStatus(t, w, queued, model.StatusCancelled)
+
+	close(release)
+	waitForStatus(t, w, first, model.StatusSuccess)
+	if status, _ := w.Status(context.Background(), queued); status != model.StatusCancelled {
+		t.Errorf("queued run status = %q, want CANCELLED", status)
+	}
+	if got := stepStore.countByRun(queued); got != 0 {
+		t.Errorf("cancelled queued run produced %d step runs, want 0", got)
+	}
+}
+
+func TestCancelValidation(t *testing.T) {
+	registry := tools.NewToolRegistry(0)
+	if err := registry.Register(mock.New(mock.Config{Name: "mock.ok"})); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	w := newTestWorker(t, worker.Config{}, registry, newMemoryRunStore(), newMemoryStepStore())
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop(context.Background())
+
+	if err := w.Cancel(context.Background(), ""); err == nil {
+		t.Error("Cancel with empty ID: got nil error")
+	}
+	if err := w.Cancel(context.Background(), "missing"); !errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("Cancel missing error = %v, want ErrNotFound", err)
+	}
+
+	runID, err := w.Submit(context.Background(), worker.SubmitRequest{
+		WorkflowID: "wf-1",
+		Steps:      sampleSteps("mock.ok"),
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitForStatus(t, w, runID, model.StatusSuccess)
+	if err := w.Cancel(context.Background(), runID); !errors.Is(err, worker.ErrRunNotCancellable) {
+		t.Errorf("Cancel terminal run error = %v, want ErrRunNotCancellable", err)
+	}
+}
+
+func TestSubmitCarriesMaxExecutionTime(t *testing.T) {
+	registry := tools.NewToolRegistry(0)
+	if err := registry.Register(mock.New(mock.Config{Name: "mock.slow", Delay: 500 * time.Millisecond})); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	w := newTestWorker(t, worker.Config{}, registry, newMemoryRunStore(), newMemoryStepStore())
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop(context.Background())
+
+	runID, err := w.Submit(context.Background(), worker.SubmitRequest{
+		WorkflowID:       "wf-1",
+		Steps:            sampleSteps("mock.slow"),
+		MaxExecutionTime: model.Duration(30 * time.Millisecond),
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitForStatus(t, w, runID, model.StatusFailed)
+}

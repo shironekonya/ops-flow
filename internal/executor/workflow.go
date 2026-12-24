@@ -28,10 +28,11 @@ type StepRunStore interface {
 
 // ExecuteRequest holds the inputs for one workflow execution.
 type ExecuteRequest struct {
-	RunID      string
-	WorkflowID string
-	Steps      []model.Step
-	Input      map[string]any
+	RunID            string
+	WorkflowID       string
+	Steps            []model.Step
+	Input            map[string]any
+	MaxExecutionTime model.Duration
 }
 
 // WorkflowExecutor runs a workflow's steps in order and persists execution records.
@@ -71,11 +72,14 @@ func (e *WorkflowExecutor) Execute(ctx context.Context, req ExecuteRequest) erro
 
 	now := time.Now().UTC()
 	run := &model.WorkflowRun{
-		ID:         req.RunID,
-		WorkflowID: req.WorkflowID,
-		Status:     model.StatusRunning,
-		StartedAt:  &now,
-		CreatedAt:  now,
+		ID:               req.RunID,
+		WorkflowID:       req.WorkflowID,
+		Status:           model.StatusRunning,
+		Steps:            req.Steps,
+		Input:            model.JSONObject(req.Input),
+		MaxExecutionTime: req.MaxExecutionTime,
+		StartedAt:        &now,
+		CreatedAt:        now,
 	}
 	if err := e.runStore.Create(ctx, run); err != nil {
 		return fmt.Errorf("create workflow run %q: %w", req.RunID, err)
@@ -105,7 +109,16 @@ func (e *WorkflowExecutor) ExecuteExisting(ctx context.Context, run *model.Workf
 }
 
 func (e *WorkflowExecutor) executeSteps(ctx context.Context, run *model.WorkflowRun, steps []model.Step, input map[string]any) error {
+	// The workflow-level deadline bounds the whole run, including retries and
+	// retry intervals. A non-positive value means no extra deadline.
+	if run.MaxExecutionTime > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(run.MaxExecutionTime))
+		defer cancel()
+	}
+
 	currentInput := copyMap(input)
+	var failures []error
 	for _, step := range steps {
 		stepInput := mergeInput(currentInput, step.Config)
 		stepRun := &model.StepRun{
@@ -126,16 +139,25 @@ func (e *WorkflowExecutor) executeSteps(ctx context.Context, run *model.Workflow
 			return e.failRun(ctx, run, fmt.Errorf("update step run %q to running: %w", stepRun.ID, err))
 		}
 
-		output, execErr := e.steps.Execute(ctx, step, stepInput)
+		output, attempts, execErr := e.steps.Execute(ctx, step, stepInput)
 		finished := time.Now().UTC()
 		stepRun.FinishedAt = &finished
+		stepRun.Attempts = attempts
 		if execErr != nil {
 			stepRun.Status = failureStatus(ctx)
 			msg := execErr.Error()
 			stepRun.Error = &msg
 			stepRun.Output = model.JSONObject(output)
 			updateErr := e.updateStepStatus(ctx, stepRun)
-			return e.failRun(ctx, run, errors.Join(execErr, updateErr))
+			failure := errors.Join(execErr, updateErr)
+			// Cancellation always terminates the workflow, even with on_failure=skip.
+			if step.OnFailure != model.FailurePolicySkip || ctx.Err() != nil {
+				return e.failRun(ctx, run, failure)
+			}
+			// Skip: keep the failure in the record, do not advance currentInput,
+			// and continue with the next step.
+			failures = append(failures, failure)
+			continue
 		}
 
 		stepRun.Status = model.StatusSuccess
@@ -147,18 +169,31 @@ func (e *WorkflowExecutor) executeSteps(ctx context.Context, run *model.Workflow
 	}
 
 	finished := time.Now().UTC()
-	run.Status = model.StatusSuccess
 	run.FinishedAt = &finished
+	if len(failures) > 0 {
+		run.Status = model.StatusFailed
+		persistCtx, cancel := withPersistTimeout(ctx)
+		defer cancel()
+		updateErr := e.runStore.Update(persistCtx, run)
+		return errors.Join(append(failures, updateErr)...)
+	}
+	run.Status = model.StatusSuccess
 	if err := e.runStore.Update(ctx, run); err != nil {
 		return fmt.Errorf("update workflow run %q to success: %w", run.ID, err)
 	}
 	return nil
 }
 
+// withPersistTimeout detaches status updates from a canceled or expired
+// context so terminal states can still be written to the store.
+func withPersistTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+}
+
 // updateStepStatus persists a step run's terminal status even when ctx was
 // canceled, so execution records remain traceable.
 func (e *WorkflowExecutor) updateStepStatus(ctx context.Context, stepRun *model.StepRun) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	persistCtx, cancel := withPersistTimeout(ctx)
 	defer cancel()
 	return e.stepStore.Update(persistCtx, stepRun)
 }
@@ -167,7 +202,7 @@ func (e *WorkflowExecutor) failRun(ctx context.Context, run *model.WorkflowRun, 
 	finished := time.Now().UTC()
 	run.Status = failureStatus(ctx)
 	run.FinishedAt = &finished
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPersistTimeout)
+	persistCtx, cancel := withPersistTimeout(ctx)
 	defer cancel()
 	updateErr := e.runStore.Update(persistCtx, run)
 	return errors.Join(cause, updateErr)

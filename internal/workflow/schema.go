@@ -20,20 +20,23 @@ var toolNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`
 
 // Definition is the root of a workflow YAML document.
 type Definition struct {
-	Name        string     `yaml:"name"`
-	Description string     `yaml:"description,omitempty"`
-	Version     int        `yaml:"version,omitempty"`
-	Steps       []StepSpec `yaml:"steps"`
+	Name             string         `yaml:"name"`
+	Description      string         `yaml:"description,omitempty"`
+	Version          int            `yaml:"version,omitempty"`
+	MaxExecutionTime model.Duration `yaml:"max_execution_time,omitempty"`
+	Steps            []StepSpec     `yaml:"steps"`
 }
 
 // StepSpec defines one step in a workflow definition.
 type StepSpec struct {
-	ID      string           `yaml:"id"`
-	Name    string           `yaml:"name,omitempty"`
-	Tool    string           `yaml:"tool"`
-	Config  model.JSONObject `yaml:"config,omitempty"`
-	Retry   int              `yaml:"retry,omitempty"`
-	Timeout model.Duration   `yaml:"timeout"`
+	ID            string              `yaml:"id"`
+	Name          string              `yaml:"name,omitempty"`
+	Tool          string              `yaml:"tool"`
+	Config        model.JSONObject    `yaml:"config,omitempty"`
+	Retry         int                 `yaml:"retry,omitempty"`
+	RetryInterval model.Duration      `yaml:"retry_interval,omitempty"`
+	OnFailure     model.FailurePolicy `yaml:"on_failure,omitempty"`
+	Timeout       model.Duration      `yaml:"timeout"`
 }
 
 // Parse decodes YAML bytes into a Definition and validates it.
@@ -63,7 +66,8 @@ func ParseFile(path string) (*Definition, error) {
 	return def, nil
 }
 
-// Validate checks required fields, tool name format, step IDs, retry, and timeout.
+// Validate checks required fields, tool name format, step IDs, retry, retry
+// interval, failure policy, timeout, and the workflow maximum execution time.
 // Step order is preserved by the YAML list order.
 func (d *Definition) Validate() error {
 	var errs []string
@@ -73,6 +77,9 @@ func (d *Definition) Validate() error {
 	}
 	if d.Version < 0 {
 		errs = append(errs, "version must not be negative")
+	}
+	if d.MaxExecutionTime < 0 {
+		errs = append(errs, "max_execution_time must not be negative")
 	}
 	if len(d.Steps) == 0 {
 		errs = append(errs, "steps must not be empty")
@@ -97,6 +104,12 @@ func (d *Definition) Validate() error {
 
 		if step.Retry < 0 {
 			errs = append(errs, prefix+": retry must not be negative")
+		}
+		if step.RetryInterval < 0 {
+			errs = append(errs, prefix+": retry_interval must not be negative")
+		}
+		if !step.OnFailure.IsValid() {
+			errs = append(errs, fmt.Sprintf("%s: invalid on_failure %q, expected fail or skip", prefix, step.OnFailure))
 		}
 		if step.Timeout <= 0 {
 			errs = append(errs, prefix+": timeout is required and must be greater than zero")
@@ -132,12 +145,14 @@ func (d *Definition) ToModel() model.Workflow {
 	steps := make([]model.Step, 0, len(d.Steps))
 	for _, spec := range d.Steps {
 		steps = append(steps, model.Step{
-			ID:      spec.ID,
-			Name:    spec.Name,
-			Type:    spec.Tool,
-			Config:  spec.Config,
-			Retry:   spec.Retry,
-			Timeout: spec.Timeout,
+			ID:            spec.ID,
+			Name:          spec.Name,
+			Type:          spec.Tool,
+			Config:        spec.Config,
+			Retry:         spec.Retry,
+			RetryInterval: spec.RetryInterval,
+			OnFailure:     spec.OnFailure,
+			Timeout:       spec.Timeout,
 		})
 	}
 	return model.Workflow{

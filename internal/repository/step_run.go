@@ -103,6 +103,7 @@ func (r *StepRunRepository) Update(ctx context.Context, stepRun *model.StepRun) 
 		"input":       string(input),
 		"output":      string(output),
 		"error":       stepRun.Error,
+		"attempts":    stepRun.Attempts,
 		"started_at":  stepRun.StartedAt,
 		"finished_at": stepRun.FinishedAt,
 	}

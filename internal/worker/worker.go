@@ -17,9 +17,10 @@ import (
 )
 
 var (
-	ErrDuplicateRun  = errors.New("workflow run already exists")
-	ErrWorkerStopped = errors.New("worker is stopped")
-	ErrNotStarted    = errors.New("worker is not started")
+	ErrDuplicateRun      = errors.New("workflow run already exists")
+	ErrWorkerStopped     = errors.New("worker is stopped")
+	ErrNotStarted        = errors.New("worker is not started")
+	ErrRunNotCancellable = errors.New("workflow run is not cancellable")
 )
 
 // RunStore is the persistence contract Worker needs.
@@ -53,10 +54,11 @@ func (c Config) withDefaults() Config {
 
 // SubmitRequest carries the payload for a new workflow run.
 type SubmitRequest struct {
-	RunID      string // optional; generated when empty
-	WorkflowID string
-	Steps      []model.Step
-	Input      model.JSONObject
+	RunID            string // optional; generated when empty
+	WorkflowID       string
+	Steps            []model.Step
+	Input            model.JSONObject
+	MaxExecutionTime model.Duration
 }
 
 // Worker submits workflow runs to a persistent store and executes them in the
@@ -75,6 +77,7 @@ type Worker struct {
 	started  bool
 	stopped  bool
 	inflight map[string]struct{}
+	running  map[string]context.CancelFunc
 	wg       sync.WaitGroup
 }
 
@@ -96,6 +99,7 @@ func New(cfg Config, store RunStore, exec *executor.WorkflowExecutor) (*Worker, 
 		ctx:      ctx,
 		cancel:   cancel,
 		inflight: make(map[string]struct{}),
+		running:  make(map[string]context.CancelFunc),
 	}, nil
 }
 
@@ -196,12 +200,13 @@ func (w *Worker) Submit(ctx context.Context, req SubmitRequest) (string, error) 
 
 	now := time.Now().UTC()
 	run := &model.WorkflowRun{
-		ID:         runID,
-		WorkflowID: req.WorkflowID,
-		Status:     model.StatusPending,
-		Steps:      req.Steps,
-		Input:      req.Input,
-		CreatedAt:  now,
+		ID:               runID,
+		WorkflowID:       req.WorkflowID,
+		Status:           model.StatusPending,
+		Steps:            req.Steps,
+		Input:            req.Input,
+		MaxExecutionTime: req.MaxExecutionTime,
+		CreatedAt:        now,
 	}
 	if err := w.store.Create(ctx, run); err != nil {
 		return "", fmt.Errorf("create workflow run %q: %w", runID, err)
@@ -223,6 +228,46 @@ func (w *Worker) Status(ctx context.Context, runID string) (model.Status, error)
 		return "", err
 	}
 	return run.Status, nil
+}
+
+// Cancel stops one PENDING or RUNNING run. A run already being executed is
+// canceled through its context (the executor persists CANCELLED); a queued run
+// is marked CANCELLED so the consumer skips it.
+func (w *Worker) Cancel(ctx context.Context, runID string) error {
+	if runID == "" {
+		return errors.New("run ID is required")
+	}
+	run, err := w.store.GetByID(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.Status != model.StatusPending && run.Status != model.StatusRunning {
+		return fmt.Errorf("cancel run %q (status %s): %w", runID, run.Status, ErrRunNotCancellable)
+	}
+
+	w.mu.Lock()
+	cancel, executing := w.running[runID]
+	w.mu.Unlock()
+	if executing {
+		cancel()
+		return nil
+	}
+
+	now := time.Now().UTC()
+	run.Status = model.StatusCancelled
+	run.FinishedAt = &now
+	if err := w.store.Update(ctx, run); err != nil {
+		return fmt.Errorf("cancel queued run %q: %w", runID, err)
+	}
+
+	// Close the race where a consumer started between GetByID and Update.
+	w.mu.Lock()
+	cancel, executing = w.running[runID]
+	w.mu.Unlock()
+	if executing {
+		cancel()
+	}
+	return nil
 }
 
 // Stop cancels in-flight work and waits for consumers to exit, bounded by ctx.
@@ -306,7 +351,23 @@ func (w *Worker) process(runID string) {
 		return
 	}
 
-	if err := w.executor.ExecuteExisting(w.ctx, run, run.Steps); err != nil {
+	runCtx, cancel := context.WithCancel(w.ctx)
+	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		cancel()
+		return
+	}
+	w.running[runID] = cancel
+	w.mu.Unlock()
+	defer func() {
+		cancel()
+		w.mu.Lock()
+		delete(w.running, runID)
+		w.mu.Unlock()
+	}()
+
+	if err := w.executor.ExecuteExisting(runCtx, run, run.Steps); err != nil {
 		w.cfg.Logger.Error("execute workflow run", "run_id", runID, "error", err)
 	}
 }

@@ -33,13 +33,16 @@ func TestStepExecutorExecute(t *testing.T) {
 		t.Fatalf("NewStepExecutor: %v", err)
 	}
 
-	output, err := stepExec.Execute(context.Background(), model.Step{
+	output, attempts, err := stepExec.Execute(context.Background(), model.Step{
 		ID:      "s1",
 		Type:    "mock.echo",
 		Timeout: model.Duration(5 * time.Second),
 	}, map[string]any{"message": "hello"})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1", attempts)
 	}
 	if output["echo"] != "ok" {
 		t.Errorf("output = %#v, want echo=ok", output)
@@ -57,11 +60,14 @@ func TestStepExecutorTimeout(t *testing.T) {
 		t.Fatalf("NewStepExecutor: %v", err)
 	}
 
-	_, err = stepExec.Execute(context.Background(), model.Step{
+	_, attempts, err := stepExec.Execute(context.Background(), model.Step{
 		ID:      "s1",
 		Type:    "mock.slow",
 		Timeout: model.Duration(20 * time.Millisecond),
 	}, nil)
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (system failure without retry)", attempts)
+	}
 	if !errors.Is(err, tools.ErrTimeout) {
 		t.Fatalf("Execute error = %v, want ErrTimeout", err)
 	}
@@ -78,7 +84,7 @@ func TestStepExecutorWrapsToolError(t *testing.T) {
 		t.Fatalf("NewStepExecutor: %v", err)
 	}
 
-	_, err = stepExec.Execute(context.Background(), model.Step{ID: "s1", Type: "mock.fail"}, nil)
+	_, _, err = stepExec.Execute(context.Background(), model.Step{ID: "s1", Type: "mock.fail"}, nil)
 	var toolErr *tools.ToolError
 	if !errors.As(err, &toolErr) {
 		t.Fatalf("Execute error = %v, want *ToolError in chain", err)
