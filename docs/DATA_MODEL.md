@@ -1,6 +1,6 @@
 # OpsFlow 数据模型
 
-本文件描述 Phase 1.2 定义的数据模型与 JSON 规则、Phase 1.3 落地的表结构，以及 Phase 2.3 / 2.4 追加的执行载荷与失败处理字段。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
+本文件描述 Phase 1.2 定义的数据模型与 JSON 规则、Phase 1.3 落地的表结构，以及 Phase 2.3 / 2.4 / 2.5 追加的执行载荷、失败处理与工作流级最大执行时间字段。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
 
 ## 类型约定
 
@@ -26,9 +26,11 @@
 
 ## Workflow
 
-字段：`id`、`name`、`description`、`version`、`enabled`、`steps`、`created_at`、`updated_at`。
+字段：`id`、`name`、`description`、`version`、`enabled`、`steps`、`max_execution_time`、`created_at`、`updated_at`。
 
 `Steps` 是内嵌在 Workflow 定义中的有序步骤列表，不对应独立的 `steps` 表。这样与 Phase 1.3 的仓库规划保持一致：只实现 Workflow / WorkflowRun / StepRun Repository。
+
+`max_execution_time` 是整条 run 的执行上限（纳秒，`0` 表示不设额外上限），提交执行时由 API 复制到 `WorkflowRun.MaxExecutionTime`。
 
 ### Step
 
@@ -71,8 +73,11 @@
 | version | INTEGER | NOT NULL |
 | enabled | BOOLEAN | NOT NULL |
 | steps | JSONB | NOT NULL |
+| max_execution_time | BIGINT | NOT NULL, DEFAULT 0（纳秒） |
 | created_at | TIMESTAMPTZ | NOT NULL |
 | updated_at | TIMESTAMPTZ | NOT NULL |
+
+`max_execution_time` 由 `000004_add_workflow_max_execution_time.up.sql` 追加。
 
 ### workflow_runs
 

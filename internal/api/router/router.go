@@ -8,12 +8,24 @@ import (
 	"opsflow/internal/api/handler"
 )
 
-// New builds the root HTTP handler.
-func New(logger *slog.Logger) http.Handler {
+// New builds the root HTTP handler. A nil workflows handler registers the API
+// endpoints with nil dependencies, so they respond 503 until configured.
+func New(logger *slog.Logger, workflows *handler.WorkflowHandler) http.Handler {
 	mux := http.NewServeMux()
 	health := handler.NewHealthHandler(logger)
+	if workflows == nil {
+		workflows = handler.NewWorkflowHandler(logger, nil, nil, nil, nil)
+	}
 
 	mux.HandleFunc("/healthz", health.Health)
 	mux.HandleFunc("/readyz", health.Ready)
+
+	mux.HandleFunc("POST /api/v1/workflows", workflows.CreateWorkflow)
+	mux.HandleFunc("GET /api/v1/workflows", workflows.ListWorkflows)
+	mux.HandleFunc("GET /api/v1/workflows/{id}", workflows.GetWorkflow)
+	mux.HandleFunc("POST /api/v1/workflows/{id}/runs", workflows.SubmitRun)
+	mux.HandleFunc("GET /api/v1/runs/{id}", workflows.GetRun)
+	mux.HandleFunc("GET /api/v1/runs/{id}/steps", workflows.ListRunSteps)
+	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", workflows.CancelRun)
 	return mux
 }

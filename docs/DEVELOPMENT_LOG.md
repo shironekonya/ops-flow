@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段二 工作流引擎
-- 当前任务：Phase 2.4 失败处理（已完成）
+- 当前任务：Phase 2.5 工作流 API（已完成）
 - 最后完成日期：2026-12-24
-- Git Commit：fd33804f9d3fb8268066365a5153c80628b49500
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -92,14 +92,23 @@
 - [x] `Worker` 增加 `running` 上下文表与 `Cancel`，覆盖执行中与排队中任务
 - [x] 编写失败场景测试（错误分类、重试次数/间隔、业务错误不重试、超时、取消、skip/fail 策略、最大执行时间、attempts、Schema 新字段、Worker 取消）
 
+### Phase 2.5 工作流 API
+
+- [x] `model.Workflow` 追加 `MaxExecutionTime`，新增 `000004` Migration；`WorkflowRepository.Update` 追加该列
+- [x] `workflow.Definition` / `StepSpec` 追加 JSON 标签，新增 `ParseJSON`（严格未知字段、复用 `Validate`）；`ToModel` 传递最大执行时间
+- [x] 实现 `internal/api/handler/workflow.go` 的 7 个端点与窄接口依赖（WorkflowStore / RunStore / StepRunStore / Runner）
+- [x] 统一错误映射：`404` 未找到、`409` 重复 run 或不可取消、`400` 校验错误、`503` 未配置数据库、`500` 内部错误
+- [x] `router.New` 接入 7 个方法路由；`cmd/server` 在 DSN 非空时装配 Repository + 空 ToolRegistry + Executor + Worker 并启停，DSN 为空时 API 返回 `503`
+- [x] 编写端到端 HTTP 测试（创建→执行→查询 run/steps→取消）、参数校验/404/405/409/503 测试
+- [x] 真实服务冒烟：无 DB 时 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
+
 ## 进行中
 
 - [ ] 无
 
 ## 未完成
 
-- [ ] 工作流 HTTP API（Phase 2.5，含 HTTP 取消端点）
-- [ ] 持久化 ID 生成（当前 Run ID 由 crypto/rand 生成）
+- [ ] 持久化 ID 生成（当前 Workflow ID / Run ID 均由 crypto/rand 生成）
 - [ ] `/readyz` 数据库健康检查
 - [ ] 真实 PostgreSQL 上的集成测试执行
 - [ ] 将工具注册到 HTTP 服务并接入真实基础设施
@@ -111,9 +120,10 @@
   - `internal/worker`：原有 8 个 + 新增 4 个测试（取消执行中、取消排队中、取消参数校验、最大执行时间载荷）全部通过
   - `internal/model`：新增 `TestFailurePolicyJSON`；`TestDurationJSON` 更新为零值合法
   - `internal/workflow`：新增 3 个失败处理字段测试（含 3 个非法用例）
+  - `internal/api/router`：新增 4 个端到端 HTTP 测试（生命周期、取消、参数校验与错误码、无 DB 503），全部通过
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
-- 接口冒烟：Phase 1.1 验证仍有效
+- 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
 - 优雅关闭：代码已实现；Windows Git Bash 下发送 SIGTERM/SIGINT 未能触发 Go 信号处理，未在本机确认
 
 ## 技术问题
@@ -122,8 +132,9 @@
 - Windows Git Bash 中向进程发送 SIGTERM/SIGINT 未触发服务的优雅关闭日志，该项未在本机验证。
 - 本机无 gcc，无法启用 cgo，因此 `go test -race` 竞态检测未执行；本阶段 `Worker.Cancel` 与 `running` 上下文表的并发安全性仅通过逻辑审查与并发测试覆盖。
 - `model.Duration` 由"必须为正"调整为"非负"，属于为支持 `retry_interval` / `max_execution_time` 零值而做的行为变更；`timeout` 的正数约束仍在 `workflow.Validate` 中。
-- `ApplyMigrations` 只执行 `*.up.sql`；Phase 2.3 追加的 `000002` 与 Phase 2.4 的 `000003` 原文件名均缺少 `.up` 后缀，本阶段已统一命名修复，未改动执行器代码。真实数据库上的 Migration 应用仍未验证（无 DSN）。
+- `ApplyMigrations` 只执行 `*.up.sql`；Phase 2.3 追加的 `000002` 与 Phase 2.4 的 `000003` 原文件名均缺少 `.up` 后缀，Phase 2.4 已统一命名修复，未改动执行器代码。真实数据库上的 Migration 应用仍未验证（无 DSN）。
+- `405 Method Not Allowed` 由 Go 1.22 `http.ServeMux` 生成（纯文本），其余错误统一为 JSON `{"error":"..."}`。
 
 ## 下一步
 
-- Phase 2.5：实现工作流 HTTP API（创建 / 列表 / 详情 / 提交执行 / 查询 run / 取消 run），把 Worker 与失败处理接线到 HTTP 服务。
+- Phase 3.1：接入 Kubernetes（client-go），实现 Deployment / Pod / Events / ReplicaSet 查询与异常状态识别。

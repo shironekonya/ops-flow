@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1～2.4**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理）。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**，以及阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API）。
 
 ## 当前能力
 
@@ -19,9 +19,10 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - `WorkflowExecutor` / `StepExecutor`：顺序执行、状态更新、输入输出传递、执行记录持久化、上下文取消与超时控制
 - `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复、单任务取消与优雅停机
 - 失败处理：可配置重试与重试间隔、工作流最大执行时间、失败终止 / 失败跳过、业务与系统错误区分、取消执行
+- 工作流 HTTP API：7 个端点覆盖创建、查询、提交执行、步骤查询与取消
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含工作流 API、审批与回滚、Kubernetes / Prometheus / Jenkins 集成，也未将工具或工作流注册到 HTTP 服务。
+当前仓库不包含审批与回滚、Kubernetes / Prometheus / Jenkins 集成；服务启动时工具注册表为空，真实工具将在阶段三接入。
 
 ## 环境要求
 
@@ -74,7 +75,7 @@ Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、
 OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=disable' make migrate
 ```
 
-Migration 文件位于 `migrations/`，按顺序为 `000001`（三张基础表）、`000002`（`workflow_runs` 的执行载荷列 `steps`、`input`）、`000003`（`workflow_runs.max_execution_time`、`step_runs.attempts`）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+Migration 文件位于 `migrations/`，按顺序为 `000001`（三张基础表）、`000002`（`workflow_runs` 的执行载荷列 `steps`、`input`）、`000003`（`workflow_runs.max_execution_time`、`step_runs.attempts`）、`000004`（`workflows.max_execution_time`）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
 
 三个 Repository 均提供基础 CRUD：
 
@@ -166,7 +167,38 @@ Phase 2.3 在 `internal/worker` 实现了异步 Worker：
 - `Start(ctx)` 启动恢复：重新入队 `PENDING` run，把上次进程崩溃遗留的 `RUNNING` run 标记为 `FAILED`（不自动重跑）。
 - `Stop(ctx)` 取消在途执行并等待消费者退出，停机后拒绝新提交。
 
-尚未接线到 `cmd/server` 或 HTTP 接口（Phase 2.5）。
+`cmd/server` 在 `database.dsn` 非空时装配 Repository、ToolRegistry、StepExecutor、WorkflowExecutor 与 Worker，并随服务启动/停止；`database.dsn` 为空时跳过数据库与 Worker，API 端点返回 `503 Service Unavailable`。
+
+## 工作流 API
+
+Phase 2.5 在 `internal/api/handler` 与 `internal/api/router` 实现了 7 个端点：
+
+| 方法 | 路径 | 说明 | 成功状态码 |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/workflows` | 创建工作流（JSON 定义，见下） | `201` |
+| `GET` | `/api/v1/workflows` | 列出所有工作流 | `200` |
+| `GET` | `/api/v1/workflows/{id}` | 查询单个工作流 | `200` |
+| `POST` | `/api/v1/workflows/{id}/runs` | 提交异步执行，返回 `run_id` | `201` |
+| `GET` | `/api/v1/runs/{id}` | 查询运行状态与载荷 | `200` |
+| `GET` | `/api/v1/runs/{id}/steps` | 查询该 run 的步骤执行记录 | `200` |
+| `POST` | `/api/v1/runs/{id}/cancel` | 取消运行中或排队中的 run | `200` |
+
+创建工作流请求体与 [工作流 YAML Schema](#工作流定义) 字段一致，例如：
+
+```json
+{
+  "name": "deployment-check",
+  "max_execution_time": "2m",
+  "steps": [
+    {"id": "check-pods", "tool": "kubernetes.pod_status", "timeout": "30s", "retry": 2, "retry_interval": "1s"},
+    {"id": "evaluate", "tool": "workflow.evaluate", "timeout": "10s", "on_failure": "skip"}
+  ]
+}
+```
+
+- 服务端生成 `wf-<hex>` 工作流 ID；`POST /runs` 的请求体可选 `{"input": {...}, "run_id": "..."}`，`run_id` 省略时由 Worker 生成。
+- 校验与错误：`400` 参数/定义非法、`404` 资源不存在、`405` 方法不允许、`409` 重复 `run_id` 或任务不可取消、`503` 未配置数据库、`500` 内部错误；除 `405`（由标准库路由生成）外均返回 `{"error":"..."}`。
+- 端到端流程通过 `httptest` 与内存存储验证（创建 → 执行 → 查询 run/steps → 取消）；尚未在真实 PostgreSQL 上运行。
 
 ## 配置
 
@@ -248,6 +280,7 @@ opsflow/
 - `/readyz` 当前不检查数据库连接状态。
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
-- 尚未实现工作流 HTTP API（含 HTTP 取消端点）、ID 持久化生成器。
+- 尚未实现 HTTP 鉴权、工作流更新/删除接口、分页与持久化 ID 序列生成器；405 响应由标准库路由生成（纯文本），非 JSON。
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
-- 执行引擎、Worker、工具接口与工作流 Schema 仅通过内存存储单元测试验证，尚未注册到 HTTP 服务或接入真实数据库运行。
+- 服务启动时工具注册表为空，提交引用未注册工具的 run 会失败（业务错误，不重试）；真实工具将在阶段三接入。
+- 执行引擎、Worker、工作流 API 与 Schema 仅通过内存存储测试验证，尚未接入真实数据库运行。

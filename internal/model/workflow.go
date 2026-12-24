@@ -6,14 +6,15 @@ import "time"
 // Steps are embedded in the workflow definition; Phase 1.3 persists them as a
 // JSONB column instead of a standalone steps table.
 type Workflow struct {
-	ID          string    `gorm:"column:id;primaryKey;type:text" json:"id"`
-	Name        string    `gorm:"column:name;type:text;not null" json:"name"`
-	Description string    `gorm:"column:description;type:text;not null" json:"description"`
-	Version     int       `gorm:"column:version;type:integer;not null" json:"version"`
-	Enabled     bool      `gorm:"column:enabled;type:boolean;not null" json:"enabled"`
-	Steps       []Step    `gorm:"column:steps;type:jsonb;not null;serializer:json" json:"steps"`
-	CreatedAt   time.Time `gorm:"column:created_at;type:timestamptz;not null" json:"created_at"`
-	UpdatedAt   time.Time `gorm:"column:updated_at;type:timestamptz;not null" json:"updated_at"`
+	ID               string    `gorm:"column:id;primaryKey;type:text" json:"id"`
+	Name             string    `gorm:"column:name;type:text;not null" json:"name"`
+	Description      string    `gorm:"column:description;type:text;not null" json:"description"`
+	Version          int       `gorm:"column:version;type:integer;not null" json:"version"`
+	Enabled          bool      `gorm:"column:enabled;type:boolean;not null" json:"enabled"`
+	Steps            []Step    `gorm:"column:steps;type:jsonb;not null;serializer:json" json:"steps"`
+	MaxExecutionTime Duration  `gorm:"column:max_execution_time;type:bigint;not null" json:"max_execution_time"`
+	CreatedAt        time.Time `gorm:"column:created_at;type:timestamptz;not null" json:"created_at"`
+	UpdatedAt        time.Time `gorm:"column:updated_at;type:timestamptz;not null" json:"updated_at"`
 }
 
 // TableName returns the PostgreSQL table for Workflow.

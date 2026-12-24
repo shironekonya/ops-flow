@@ -86,12 +86,13 @@ func (r *WorkflowRepository) Update(ctx context.Context, workflow *model.Workflo
 	}
 	now := time.Now().UTC()
 	updates := map[string]any{
-		"name":        workflow.Name,
-		"description": workflow.Description,
-		"version":     workflow.Version,
-		"enabled":     workflow.Enabled,
-		"steps":       string(steps),
-		"updated_at":  now,
+		"name":               workflow.Name,
+		"description":        workflow.Description,
+		"version":            workflow.Version,
+		"enabled":            workflow.Enabled,
+		"steps":              string(steps),
+		"max_execution_time": workflow.MaxExecutionTime,
+		"updated_at":         now,
 	}
 
 	result := r.db.WithContext(ctx).

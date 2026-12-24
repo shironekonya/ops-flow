@@ -3,8 +3,10 @@ package workflow
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -18,25 +20,25 @@ import (
 // toolNamePattern matches "<namespace>.<name>" with lowercase segments.
 var toolNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
 
-// Definition is the root of a workflow YAML document.
+// Definition is the root of a workflow YAML / JSON document.
 type Definition struct {
-	Name             string         `yaml:"name"`
-	Description      string         `yaml:"description,omitempty"`
-	Version          int            `yaml:"version,omitempty"`
-	MaxExecutionTime model.Duration `yaml:"max_execution_time,omitempty"`
-	Steps            []StepSpec     `yaml:"steps"`
+	Name             string         `yaml:"name" json:"name"`
+	Description      string         `yaml:"description,omitempty" json:"description,omitempty"`
+	Version          int            `yaml:"version,omitempty" json:"version,omitempty"`
+	MaxExecutionTime model.Duration `yaml:"max_execution_time,omitempty" json:"max_execution_time,omitempty"`
+	Steps            []StepSpec     `yaml:"steps" json:"steps"`
 }
 
 // StepSpec defines one step in a workflow definition.
 type StepSpec struct {
-	ID            string              `yaml:"id"`
-	Name          string              `yaml:"name,omitempty"`
-	Tool          string              `yaml:"tool"`
-	Config        model.JSONObject    `yaml:"config,omitempty"`
-	Retry         int                 `yaml:"retry,omitempty"`
-	RetryInterval model.Duration      `yaml:"retry_interval,omitempty"`
-	OnFailure     model.FailurePolicy `yaml:"on_failure,omitempty"`
-	Timeout       model.Duration      `yaml:"timeout"`
+	ID            string              `yaml:"id" json:"id"`
+	Name          string              `yaml:"name,omitempty" json:"name,omitempty"`
+	Tool          string              `yaml:"tool" json:"tool"`
+	Config        model.JSONObject    `yaml:"config,omitempty" json:"config,omitempty"`
+	Retry         int                 `yaml:"retry,omitempty" json:"retry,omitempty"`
+	RetryInterval model.Duration      `yaml:"retry_interval,omitempty" json:"retry_interval,omitempty"`
+	OnFailure     model.FailurePolicy `yaml:"on_failure,omitempty" json:"on_failure,omitempty"`
+	Timeout       model.Duration      `yaml:"timeout" json:"timeout"`
 }
 
 // Parse decodes YAML bytes into a Definition and validates it.
@@ -46,6 +48,25 @@ func Parse(data []byte) (*Definition, error) {
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&def); err != nil {
 		return nil, fmt.Errorf("parse workflow YAML: %w", err)
+	}
+	if err := def.Validate(); err != nil {
+		return nil, err
+	}
+	return &def, nil
+}
+
+// ParseJSON decodes a workflow JSON document into a Definition and validates it.
+// Unknown fields are rejected, matching Parse.
+func ParseJSON(data []byte) (*Definition, error) {
+	var def Definition
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&def); err != nil {
+		return nil, fmt.Errorf("parse workflow JSON: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, errors.New("parse workflow JSON: unexpected trailing data")
 	}
 	if err := def.Validate(); err != nil {
 		return nil, err
@@ -156,10 +177,11 @@ func (d *Definition) ToModel() model.Workflow {
 		})
 	}
 	return model.Workflow{
-		Name:        d.Name,
-		Description: d.Description,
-		Version:     d.Version,
-		Enabled:     true,
-		Steps:       steps,
+		Name:             d.Name,
+		Description:      d.Description,
+		Version:          d.Version,
+		Enabled:          true,
+		Steps:            steps,
+		MaxExecutionTime: d.MaxExecutionTime,
 	}
 }

@@ -15,9 +15,14 @@ import (
 
 	"gorm.io/gorm"
 
+	"opsflow/internal/api/handler"
 	"opsflow/internal/api/router"
 	"opsflow/internal/config"
 	"opsflow/internal/database"
+	"opsflow/internal/executor"
+	"opsflow/internal/repository"
+	"opsflow/internal/tools"
+	"opsflow/internal/worker"
 )
 
 func main() {
@@ -63,9 +68,19 @@ func run() (runErr error) {
 		}
 	}()
 
+	workflows, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Server.ShutdownTimeoutSeconds)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := stopWorker(); err != nil && runErr == nil {
+			runErr = fmt.Errorf("stop worker: %w", err)
+		}
+	}()
+
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           router.New(logger),
+		Handler:           router.New(logger, workflows),
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
 		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
 		IdleTimeout:       time.Duration(cfg.Server.IdleTimeoutSeconds) * time.Second,
@@ -106,6 +121,57 @@ func run() (runErr error) {
 		}
 		return nil
 	}
+}
+
+// buildWorkflowHandler assembles the workflow API dependencies when a database
+// is configured. Without a DB it returns a nil handler so the API endpoints
+// respond 503 while health probes remain available.
+func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, func() error, error) {
+	noop := func() error { return nil }
+	if db == nil {
+		return nil, noop, nil
+	}
+
+	wfRepo, err := repository.NewWorkflowRepository(db)
+	if err != nil {
+		return nil, noop, err
+	}
+	runRepo, err := repository.NewWorkflowRunRepository(db)
+	if err != nil {
+		return nil, noop, err
+	}
+	stepRepo, err := repository.NewStepRunRepository(db)
+	if err != nil {
+		return nil, noop, err
+	}
+
+	// No tools are registered yet; real K8s / Prometheus / Jenkins tools
+	// arrive in Phase 3. Runs referencing unregistered tools fail with a
+	// CategoryNotFound business error instead of retrying.
+	registry := tools.NewToolRegistry(0)
+	stepExec, err := executor.NewStepExecutor(registry)
+	if err != nil {
+		return nil, noop, err
+	}
+	wfExec, err := executor.NewWorkflowExecutor(stepExec, runRepo, stepRepo)
+	if err != nil {
+		return nil, noop, err
+	}
+	w, err := worker.New(worker.Config{Logger: logger}, runRepo, wfExec)
+	if err != nil {
+		return nil, noop, err
+	}
+	if err := w.Start(context.Background()); err != nil {
+		return nil, noop, fmt.Errorf("start worker: %w", err)
+	}
+	logger.Info("worker started for workflow API")
+
+	stop := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownTimeoutSeconds)*time.Second)
+		defer cancel()
+		return w.Stop(ctx)
+	}
+	return handler.NewWorkflowHandler(logger, wfRepo, runRepo, stepRepo, w), stop, nil
 }
 
 func newLogger(cfg config.LogConfig) (*slog.Logger, error) {
