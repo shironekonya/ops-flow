@@ -18,6 +18,7 @@ const (
 	PodStatus        = "kubernetes.pod_status"
 	PodEvents        = "kubernetes.pod_events"
 	RolloutStatus    = "kubernetes.rollout_status"
+	Diagnose         = "kubernetes.diagnose"
 )
 
 // runFunc is the implementation of one Kubernetes tool.
@@ -59,7 +60,7 @@ func (t *Tool) Execute(ctx context.Context, input map[string]any) (map[string]an
 	return output, nil
 }
 
-// RegisterAll registers all four Kubernetes tools in registry.
+// RegisterAll registers all Kubernetes tools in registry.
 func RegisterAll(registry *tools.ToolRegistry, client *k8sclient.Client) error {
 	if registry == nil {
 		return fmt.Errorf("register kubernetes tools: registry is nil")
@@ -72,6 +73,7 @@ func RegisterAll(registry *tools.ToolRegistry, client *k8sclient.Client) error {
 		{name: PodStatus, desc: "Get Pod status, readiness and container restart counts", client: client, run: podStatus},
 		{name: PodEvents, desc: "Get Kubernetes Events for a Pod or Deployment", client: client, run: podEvents},
 		{name: RolloutStatus, desc: "Get Deployment rollout progress and conditions", client: client, run: rolloutStatus},
+		{name: Diagnose, desc: "Aggregate Deployment, Pod and Event state and detect faults", client: client, run: diagnose},
 	}
 	for _, tool := range all {
 		if err := registry.Register(tool); err != nil {

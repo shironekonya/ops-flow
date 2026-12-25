@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入** 与 **Phase 3.2：故障识别**。
 
 ## 当前能力
 
@@ -20,7 +20,8 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复、单任务取消与优雅停机
 - 失败处理：可配置重试与重试间隔、工作流最大执行时间、失败终止 / 失败跳过、业务与系统错误区分、取消执行
 - 工作流 HTTP API：7 个端点覆盖创建、查询、提交执行、步骤查询与取消
-- Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`
+- Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`
+- Kubernetes 故障识别：7 类异常信号（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本数不足、Deployment 发布失败）与聚合诊断
 - SIGINT / SIGTERM 优雅关闭
 
 当前仓库不包含审批与回滚、Prometheus / Jenkins 集成；Kubernetes 工具默认不注册，需配置 `kubernetes.enabled: true` 并具备可用 kubeconfig。
@@ -203,19 +204,36 @@ Phase 2.5 在 `internal/api/handler` 与 `internal/api/router` 实现了 7 个�
 
 ## Kubernetes 工具
 
-Phase 3.1 基于 client-go 实现了 4 个只读工具（位于 `internal/k8sclient` 与 `internal/tools/kubernetes`），统一返回 snake_case 的 `map[string]any`：
+Phase 3.1～3.2 基于 client-go 实现了 5 个只读工具（位于 `internal/k8sclient` 与 `internal/tools/kubernetes`），统一返回 snake_case 的 `map[string]any`：
 
 | 工具 | 输入 | 输出要点 |
 | --- | --- | --- |
-| `kubernetes.deployment_status` | `deployment`（必填）、`namespace` | 副本数、Ready/Available、Conditions、关联 ReplicaSet |
-| `kubernetes.pod_status` | `pod` 或 `deployment` 或 `label_selector`、`namespace` | PodPhase、Ready、容器重启次数与 Waiting 原因 |
+| `kubernetes.deployment_status` | `deployment`（必填）、`namespace` | 副本数、Ready/Available、Conditions、关联 ReplicaSet、`faults` |
+| `kubernetes.pod_status` | `pod` 或 `deployment` 或 `label_selector`、`namespace` | PodPhase、Ready、容器重启次数与 Waiting 原因、每 pod 故障码与顶层 `faults` |
 | `kubernetes.pod_events` | `pod` 或 `deployment`、`namespace`、`limit` | Events 的 Type/Reason/Message/Count/时间戳，按时间倒序 |
-| `kubernetes.rollout_status` | `deployment`（必填）、`namespace` | Generation、副本进度、Progressing/Complete、`rollout_status` |
+| `kubernetes.rollout_status` | `deployment`（必填）、`namespace` | Generation、副本进度、Progressing/Complete、`rollout_status`、`faults` |
+| `kubernetes.diagnose` | `deployment`（必填）、`namespace`、`limit` | 聚合 Deployment/Pods/Events，`healthy`、`fault_count`、`faults`、事件摘要 |
 
 - `namespace` 省略时使用配置默认值（默认取 kubeconfig 上下文命名空间，否则 `default`），也可按调用覆盖。
 - 错误映射：权限不足与资源不存在归为业务错误（`CategoryExecution`，不重试）；API 超时归为系统错误（`CategoryTimeout`，可重试）；其余为 `CategoryInternal`。
-- 仅做只读查询，不做写操作；异常状态识别属于 Phase 3.2。
-- 测试使用 client-go 的 `fake` clientset 覆盖正常输出、输入校验、namespace 覆盖、资源不存在、权限不足与超时；尚未在真实 K3s 集群验证。
+- 仅做只读查询，不做写操作、自动修复或重启 Pod。
+- 测试使用 client-go 的 `fake` clientset 覆盖正常输出、输入校验、namespace 覆盖、资源不存在、权限不足、超时与故障注入；尚未在真实 K3s 集群验证。
+
+### 故障识别（Phase 3.2）
+
+`internal/tools/kubernetes/diagnosis.go` 提供纯函数 `DetectPodFaults` / `DetectDeploymentFaults`，每条故障含 `code`、`severity`（`error` / `warning`）、`resource`、`message`：
+
+| Code | 识别条件 | Severity |
+| --- | --- | --- |
+| `POD_PENDING` | Pod 处于 `Pending` 阶段 | `warning` |
+| `CRASH_LOOP_BACK_OFF` | 容器 Waiting 原因为 `CrashLoopBackOff` | `error` |
+| `IMAGE_PULL_BACK_OFF` | 容器 Waiting 原因为 `ImagePullBackOff` / `ErrImagePull` | `error` |
+| `OOM_KILLED` | 容器终止原因为 `OOMKilled` 或退出码 `137` | `error` |
+| `READINESS_PROBE_FAILED` | 容器运行中但未 Ready，或 Ready Condition 消息含 `readiness probe` | `warning` |
+| `REPLICAS_INSUFFICIENT` | 期望副本数 > 0 且 Ready 或 Available 不足 | `error` |
+| `DEPLOYMENT_ROLLOUT_FAILED` | `Progressing=False` 或 `ReplicaFailure=True` | `error` |
+
+`faults` 以追加方式进入 `pod_status`、`deployment_status`、`rollout_status`；`kubernetes.diagnose` 一次查询并汇总 Deployment 与全部 Pod 的故障，`healthy` 为 `fault_count == 0`。
 
 ## 配置
 
@@ -307,4 +325,4 @@ opsflow/
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
 - Kubernetes 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用时服务启动报错退出。
 - 未注册工具的 run 会失败（业务错误，不重试）；Prometheus / Jenkins 工具将在后续阶段接入。
-- Kubernetes 工具仅通过 fake clientset 测试验证，尚未在真实 K3s 集群读取资源；执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。
+- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源或做真实故障注入；执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

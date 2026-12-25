@@ -133,6 +133,7 @@ func TestRegisterAllAndToolNames(t *testing.T) {
 	}
 	want := []string{
 		k8stools.DeploymentStatus,
+		k8stools.Diagnose,
 		k8stools.PodEvents,
 		k8stools.PodStatus,
 		k8stools.RolloutStatus,

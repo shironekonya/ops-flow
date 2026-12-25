@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段三 运维工具集成
-- 当前任务：Phase 3.1 Kubernetes 接入（已完成）
-- 最后完成日期：2026-12-24
-- Git Commit：2ad90b8df9eac891bd0ba840a6f766161c6dec74
+- 当前任务：Phase 3.2 Kubernetes 故障识别（已完成）
+- 最后完成日期：2026-12-25
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -111,6 +111,13 @@
 - [x] `cmd/server` 在 `kubernetes.enabled: true` 时初始化客户端并注册工具，失败则启动报错退出
 - [x] 编写 fake clientset 测试（客户端初始化、错误分类、4 个工具正常输出、参数校验、namespace 覆盖、不存在/权限/超时）
 
+### Phase 3.2 Kubernetes 故障识别
+
+- [x] 新增纯函数 `internal/tools/kubernetes/diagnosis.go`：`Fault` 结构与 7 类故障 code，`DetectPodFaults` / `DetectDeploymentFaults`
+- [x] 追加 `faults` 到 `pod_status`（每 pod 故障码 + 顶层汇总）、`deployment_status`、`rollout_status`
+- [x] 新增聚合诊断工具 `kubernetes.diagnose`：一次查询 Deployment/Pods/Events，输出 `healthy`、`fault_count`、`faults`、事件摘要，并加入 `RegisterAll`
+- [x] 编写故障注入测试（7 类故障、正常无故障、faults 字段接入、diagnose 聚合与校验）
+
 ## 进行中
 
 - [ ] 无
@@ -133,7 +140,7 @@
   - `internal/api/router`：新增 4 个端到端 HTTP 测试（生命周期、取消、参数校验与错误码、无 DB 503），全部通过
   - `internal/config`：新增 `TestKubernetesDefaultsAndOverrides`、`TestKubernetesInvalidConfig`
   - `internal/k8sclient`：6 个测试（kubeconfig 加载、默认值、错误分类 7 子用例、fake reactor）
-  - `internal/tools/kubernetes`：7 个测试（注册、4 个工具输出、输入校验、权限/不存在/超时分类）
+  - `internal/tools/kubernetes`：原有 7 个 + Phase 3.2 新增 6 个测试（7 类故障注入、正常无故障、faults 字段接入、diagnose 聚合与校验）
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -147,8 +154,8 @@
 - `model.Duration` 由"必须为正"调整为"非负"，属于为支持 `retry_interval` / `max_execution_time` 零值而做的行为变更；`timeout` 的正数约束仍在 `workflow.Validate` 中。
 - `ApplyMigrations` 只执行 `*.up.sql`；Phase 2.3 追加的 `000002` 与 Phase 2.4 的 `000003` 原文件名均缺少 `.up` 后缀，Phase 2.4 已统一命名修复，未改动执行器代码。真实数据库上的 Migration 应用仍未验证（无 DSN）。
 - `405 Method Not Allowed` 由 Go 1.22 `http.ServeMux` 生成（纯文本），其余错误统一为 JSON `{"error":"..."}`。
-- 本机无 kubeconfig / kubectl / k3s 且 6443 未监听，Phase 3.1 使用 client-go `fake` clientset 验证，未做真实 K3s 集群读取。
+- 本机无 kubeconfig / kubectl / k3s 且 6443 未监听，Phase 3.1 / 3.2 使用 client-go `fake` clientset 做故障注入验证，未做真实 K3s 集群读取或真实故障注入。
 
 ## 下一步
 
-- Phase 3.2：Kubernetes 故障识别（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、AvailableReplicas 不足等）。
+- Phase 3.3：Prometheus 接入（HTTP API、Query / QueryRange、超时、结果解析、PromQL 模板、异常处理）。

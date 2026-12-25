@@ -53,6 +53,7 @@ func rolloutStatus(ctx context.Context, client *k8sclient.Client, input map[stri
 		"complete":                  complete,
 		"rollout_status":            status,
 		"conditions":                conditions,
+		"faults":                    faultsToMaps(DetectDeploymentFaults(dep)),
 	}, nil
 }
 

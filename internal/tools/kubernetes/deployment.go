@@ -49,6 +49,7 @@ func deploymentStatus(ctx context.Context, client *k8sclient.Client, input map[s
 		"ready":                desired > 0 && dep.Status.ReadyReplicas >= desired && dep.Status.AvailableReplicas >= desired,
 		"conditions":           conditions,
 		"replicasets":          replicaSets,
+		"faults":               faultsToMaps(DetectDeploymentFaults(dep)),
 	}, nil
 }
 

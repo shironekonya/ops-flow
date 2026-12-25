@@ -57,13 +57,16 @@ func podStatus(ctx context.Context, client *k8sclient.Client, input map[string]a
 
 	sort.Slice(pods, func(i, j int) bool { return pods[i].Name < pods[j].Name })
 	items := make([]map[string]any, 0, len(pods))
+	var allFaults []Fault
 	for i := range pods {
 		items = append(items, podInfo(&pods[i]))
+		allFaults = append(allFaults, DetectPodFaults(&pods[i])...)
 	}
 	return map[string]any{
 		"namespace": ns,
 		"count":     len(items),
 		"pods":      items,
+		"faults":    faultsToMaps(allFaults),
 	}, nil
 }
 
@@ -122,6 +125,7 @@ func podInfo(pod *corev1.Pod) map[string]any {
 		"node_name":          pod.Spec.NodeName,
 		"pod_ip":             pod.Status.PodIP,
 		"container_statuses": containers,
+		"faults":             faultCodes(DetectPodFaults(pod)),
 	}
 }
 
