@@ -70,6 +70,10 @@ curl http://127.0.0.1:8080/readyz
 
 非 GET 请求会返回 `405 Method Not Allowed`。
 
+## 部署
+
+生产部署（构建产物、PostgreSQL 初始化与迁移、配置与凭据、K8s 只读 RBAC、systemd 托管、Nginx 反向代理、验收、升级回滚与故障排查）见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
+
 ## 数据模型
 
 Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、共享状态枚举与 JSON 规则。字段说明、关联关系和规划中的表结构见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
