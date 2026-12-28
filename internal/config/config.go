@@ -26,6 +26,7 @@ type Config struct {
 	Database   DatabaseConfig   `yaml:"database"`
 	Kubernetes KubernetesConfig `yaml:"kubernetes"`
 	Prometheus PrometheusConfig `yaml:"prometheus"`
+	Jenkins    JenkinsConfig    `yaml:"jenkins"`
 }
 
 // ServerConfig contains HTTP server settings.
@@ -72,6 +73,18 @@ type PrometheusConfig struct {
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
+// JenkinsConfig contains Jenkins REST API client and webhook settings.
+// Tools are registered only when Enabled is true.
+type JenkinsConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	URL            string `yaml:"url"`
+	Username       string `yaml:"username"`
+	APIToken       string `yaml:"api_token"`
+	WebhookSecret  string `yaml:"webhook_secret"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	MaxLogBytes    int    `yaml:"max_log_bytes"`
+}
+
 // Default returns the built-in baseline configuration.
 func Default() Config {
 	return Config{
@@ -105,6 +118,15 @@ func Default() Config {
 			Password:       "",
 			BearerToken:    "",
 			TimeoutSeconds: 10,
+		},
+		Jenkins: JenkinsConfig{
+			Enabled:        false,
+			URL:            "",
+			Username:       "",
+			APIToken:       "",
+			WebhookSecret:  "",
+			TimeoutSeconds: 10,
+			MaxLogBytes:    65536,
 		},
 	}
 }
@@ -201,6 +223,27 @@ func applyEnv(cfg *Config) error {
 		{"OPSFLOW_PROMETHEUS_TIMEOUT_SECONDS", func(v string) error {
 			return setPositiveIntField(&cfg.Prometheus.TimeoutSeconds, "prometheus.timeout_seconds", v)
 		}},
+		{"OPSFLOW_JENKINS_ENABLED", func(v string) error { return setBoolField(&cfg.Jenkins.Enabled, "jenkins.enabled", v) }},
+		{"OPSFLOW_JENKINS_URL", func(v string) error {
+			return setStringAllowEmpty(&cfg.Jenkins.URL, "jenkins.url", v)
+		}},
+		{"OPSFLOW_JENKINS_USERNAME", func(v string) error {
+			return setStringAllowEmpty(&cfg.Jenkins.Username, "jenkins.username", v)
+		}},
+		{"OPSFLOW_JENKINS_API_TOKEN", func(v string) error {
+			cfg.Jenkins.APIToken = v
+			return nil
+		}},
+		{"OPSFLOW_JENKINS_WEBHOOK_SECRET", func(v string) error {
+			cfg.Jenkins.WebhookSecret = v
+			return nil
+		}},
+		{"OPSFLOW_JENKINS_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Jenkins.TimeoutSeconds, "jenkins.timeout_seconds", v)
+		}},
+		{"OPSFLOW_JENKINS_MAX_LOG_BYTES", func(v string) error {
+			return setPositiveIntField(&cfg.Jenkins.MaxLogBytes, "jenkins.max_log_bytes", v)
+		}},
 	}
 
 	for _, override := range overrides {
@@ -293,6 +336,18 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Prometheus.Username) != "" && strings.TrimSpace(c.Prometheus.BearerToken) != "" {
 		return errors.New("prometheus.username and prometheus.bearer_token are mutually exclusive")
+	}
+	if c.Jenkins.TimeoutSeconds <= 0 {
+		return errors.New("jenkins.timeout_seconds must be greater than zero")
+	}
+	if c.Jenkins.MaxLogBytes <= 0 {
+		return errors.New("jenkins.max_log_bytes must be greater than zero")
+	}
+	if c.Jenkins.Enabled && strings.TrimSpace(c.Jenkins.URL) == "" {
+		return errors.New("jenkins.url is required when jenkins.enabled is true")
+	}
+	if (strings.TrimSpace(c.Jenkins.Username) == "") != (c.Jenkins.APIToken == "") {
+		return errors.New("jenkins.username and jenkins.api_token must both be set or both be empty")
 	}
 
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))

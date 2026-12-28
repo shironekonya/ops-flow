@@ -338,3 +338,99 @@ func TestPrometheusInvalidConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestJenkinsDefaultsAndOverrides(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Jenkins.Enabled || cfg.Jenkins.URL != "" || cfg.Jenkins.TimeoutSeconds != 10 || cfg.Jenkins.MaxLogBytes != 65536 || cfg.Jenkins.WebhookSecret != "" {
+		t.Errorf("unexpected jenkins defaults: %#v", cfg.Jenkins)
+	}
+
+	path = writeConfig(t, `
+server:
+  addr: ":8080"
+jenkins:
+  enabled: true
+  url: "http://127.0.0.1:8080"
+  username: "opsflow"
+  api_token: "secret-token"
+  webhook_secret: "hook-secret"
+  timeout_seconds: 4
+  max_log_bytes: 1024
+`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Jenkins.Enabled || cfg.Jenkins.URL != "http://127.0.0.1:8080" || cfg.Jenkins.Username != "opsflow" || cfg.Jenkins.APIToken != "secret-token" || cfg.Jenkins.WebhookSecret != "hook-secret" || cfg.Jenkins.TimeoutSeconds != 4 || cfg.Jenkins.MaxLogBytes != 1024 {
+		t.Errorf("unexpected jenkins config: %#v", cfg.Jenkins)
+	}
+
+	t.Setenv("OPSFLOW_JENKINS_ENABLED", "false")
+	t.Setenv("OPSFLOW_JENKINS_URL", "http://jenkins:8080")
+	t.Setenv("OPSFLOW_JENKINS_API_TOKEN", "env-token")
+	t.Setenv("OPSFLOW_JENKINS_WEBHOOK_SECRET", "env-hook")
+	t.Setenv("OPSFLOW_JENKINS_MAX_LOG_BYTES", "2048")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.Jenkins.Enabled || cfg.Jenkins.URL != "http://jenkins:8080" || cfg.Jenkins.APIToken != "env-token" || cfg.Jenkins.WebhookSecret != "env-hook" || cfg.Jenkins.MaxLogBytes != 2048 {
+		t.Errorf("unexpected jenkins overrides: %#v", cfg.Jenkins)
+	}
+}
+
+func TestJenkinsInvalidConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		envKey  string
+		envVal  string
+		wantErr string
+	}{
+		{
+			name:    "timeout zero",
+			yaml:    "server:\n  addr: \":8080\"\njenkins:\n  timeout_seconds: 0\n",
+			wantErr: "jenkins.timeout_seconds",
+		},
+		{
+			name:    "max_log_bytes zero",
+			yaml:    "server:\n  addr: \":8080\"\njenkins:\n  max_log_bytes: 0\n",
+			wantErr: "jenkins.max_log_bytes",
+		},
+		{
+			name:    "enabled without url",
+			yaml:    "server:\n  addr: \":8080\"\njenkins:\n  enabled: true\n",
+			wantErr: "jenkins.url",
+		},
+		{
+			name:    "username without api_token",
+			yaml:    "server:\n  addr: \":8080\"\njenkins:\n  username: opsflow\n",
+			wantErr: "must both be set",
+		},
+		{
+			name:    "invalid env bool",
+			yaml:    "server:\n  addr: \":8080\"\n",
+			envKey:  "OPSFLOW_JENKINS_ENABLED",
+			envVal:  "notabool",
+			wantErr: "OPSFLOW_JENKINS_ENABLED",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, tc.envVal)
+			}
+			path := writeConfig(t, tc.yaml)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Load() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

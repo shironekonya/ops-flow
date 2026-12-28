@@ -20,10 +20,12 @@ import (
 	"opsflow/internal/config"
 	"opsflow/internal/database"
 	"opsflow/internal/executor"
+	"opsflow/internal/jenkinsclient"
 	"opsflow/internal/k8sclient"
 	"opsflow/internal/promclient"
 	"opsflow/internal/repository"
 	"opsflow/internal/tools"
+	jenkinstools "opsflow/internal/tools/jenkins"
 	k8stools "opsflow/internal/tools/kubernetes"
 	promtools "opsflow/internal/tools/prometheus"
 	"opsflow/internal/worker"
@@ -72,7 +74,7 @@ func run() (runErr error) {
 		}
 	}()
 
-	workflows, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Prometheus, cfg.Server.ShutdownTimeoutSeconds)
+	workflows, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Prometheus, cfg.Jenkins, cfg.Server.ShutdownTimeoutSeconds)
 	if err != nil {
 		return err
 	}
@@ -84,7 +86,7 @@ func run() (runErr error) {
 
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           router.New(logger, workflows),
+		Handler:           router.New(logger, workflows, handler.NewJenkinsWebhookHandler(logger, cfg.Jenkins.WebhookSecret)),
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
 		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
 		IdleTimeout:       time.Duration(cfg.Server.IdleTimeoutSeconds) * time.Second,
@@ -130,7 +132,7 @@ func run() (runErr error) {
 // buildWorkflowHandler assembles the workflow API dependencies when a database
 // is configured. Without a DB it returns a nil handler so the API endpoints
 // respond 503 while health probes remain available.
-func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, promCfg config.PrometheusConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, func() error, error) {
+func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, promCfg config.PrometheusConfig, jenkinsCfg config.JenkinsConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, func() error, error) {
 	noop := func() error { return nil }
 	if db == nil {
 		return nil, noop, nil
@@ -179,6 +181,23 @@ func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.Kubern
 			return nil, noop, fmt.Errorf("register prometheus tools: %w", err)
 		}
 		logger.Info("prometheus tools registered", "tools", registry.Names())
+	}
+	if jenkinsCfg.Enabled {
+		client, err := jenkinsclient.New(jenkinsclient.Config{
+			URL:           jenkinsCfg.URL,
+			Username:      jenkinsCfg.Username,
+			APIToken:      jenkinsCfg.APIToken,
+			WebhookSecret: jenkinsCfg.WebhookSecret,
+			Timeout:       time.Duration(jenkinsCfg.TimeoutSeconds) * time.Second,
+			MaxLogBytes:   jenkinsCfg.MaxLogBytes,
+		})
+		if err != nil {
+			return nil, noop, fmt.Errorf("initialize jenkins client: %w", err)
+		}
+		if err := jenkinstools.RegisterAll(registry, client); err != nil {
+			return nil, noop, fmt.Errorf("register jenkins tools: %w", err)
+		}
+		logger.Info("jenkins tools registered", "tools", registry.Names())
 	}
 	stepExec, err := executor.NewStepExecutor(registry)
 	if err != nil {

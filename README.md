@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入**、**Phase 3.2：故障识别** 与 **Phase 3.3：Prometheus 接入**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入**、**Phase 3.2：故障识别**、**Phase 3.3：Prometheus 接入** 与 **Phase 3.4：Jenkins 接入**。
 
 ## 当前能力
 
@@ -23,9 +23,11 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`
 - Kubernetes 故障识别：7 类异常信号（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本数不足、Deployment 发布失败）与聚合诊断
 - Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`，含 PromQL 模板、查询超时与结果归一化
+- Jenkins 只读查询工具（基于 REST API）：`jenkins.job_status`、`jenkins.build_status`、`jenkins.build_log`，含 Build Number 自动关联与日志长度截断
+- Jenkins Webhook 接收端点：`POST /api/v1/webhooks/jenkins`，基于 HMAC-SHA256 签名校验来源
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含审批与回滚、Jenkins 集成；Kubernetes / Prometheus 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）与 `prometheus.enabled: true`（配置 `prometheus.url`）。
+当前仓库不包含审批与回滚；Kubernetes / Prometheus / Jenkins 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）、`prometheus.enabled: true`（配置 `prometheus.url`）与 `jenkins.enabled: true`（配置 `jenkins.url`）；Webhook 端点需配置 `jenkins.webhook_secret` 才可用。
 
 ## 环境要求
 
@@ -252,6 +254,32 @@ Phase 3.3 基于 Prometheus HTTP API（`/api/v1/query`、`/api/v1/query_range`�
 - 错误映射：`400` 归为业务错误（`CategoryInvalidInput`，不重试）；`401` / `403` / `404` 归为业务错误（`CategoryExecution`，不重试）；请求超时、`408` / `504` 归为系统错误（`CategoryTimeout`，可重试）；`429` / `5xx` 与网络错误归为 `CategoryInternal`（可重试）。
 - 测试使用 `httptest.Server` 覆盖三类重点指标、Query/QueryRange 解析、模板渲染与转义、空结果、超时、认证头与 HTTP 错误分类；尚未在真实 Prometheus 实例验证。
 
+## Jenkins 工具（Phase 3.4）
+
+Phase 3.4 基于 Jenkins REST API 实现了 3 个只读工具（位于 `internal/jenkinsclient` 与 `internal/tools/jenkins`），统一返回 snake_case 的 `map[string]any`：
+
+| 工具 | 输入 | 输出要点 |
+| --- | --- | --- |
+| `jenkins.job_status` | `job`（必填，可含 folder 路径如 `folder/app`） | 名称、URL、color、buildable、最近构建号与 builds 摘要 |
+| `jenkins.build_status` | `job`（必填）、`build_number`（可选，省略时自动取最新构建号） | number、result、building、duration_ms、timestamp、parameters |
+| `jenkins.build_log` | `job`（必填）、`build_number`（可选）、`max_bytes`（可选） | `log`、`truncated`、`total_bytes`、`returned_bytes` |
+
+- `job` 支持 folder 路径（如 `folder/app` → `/job/folder/job/app/...`），逐段转义。
+- `build_number` 省略时先查 Job 的 `lastBuildNumber` 再查对应 Build，从而把「发布任务是否完成」关联到具体 Build。
+- 控制台日志默认限制 64 KiB（`jenkins.max_log_bytes`），工具可用 `max_bytes` 覆盖（上限 1 MiB）；超长时保留**尾部**并标记 `truncated: true`。
+- 认证使用 Basic Auth（用户名 + API Token，二者同时设置或同时留空），凭据不出现在日志与错误信息中。
+- 错误映射：`400` → `CategoryInvalidInput`；`401` / `403` / `404` → `CategoryExecution`（凭据错误与资源不存在，不重试）；请求超时、`408` / `504` → `CategoryTimeout`；`429` / `5xx` 与网络错误 → `CategoryInternal`。
+- 测试使用 `httptest.Server` 覆盖 3 个工具、Build Number 自动关联、日志截断、凭据错误与分类、输入校验；尚未在真实 Jenkins 实例验证。
+- 第一版只做查询与接收事件，不触发 Jenkins 构建。
+
+### Webhook 接收
+
+`POST /api/v1/webhooks/jenkins` 接收 Jenkins Webhook 事件并校验来源：
+
+- 使用 `jenkins.webhook_secret` 对原始请求体计算 HMAC-SHA256，校验头 `X-Hub-Signature-256: sha256=<hex>`（常量时间比较）；签名缺失或错误返回 `401`，未配置 secret 返回 `503`。
+- 校验通过后返回 `200` 与标准化事件摘要（`received`、`job`、`build_number`、`status`、`url`）；请求体上限 1 MiB。
+- 仅接收事件，不触发构建、不持久化、不把 secret 写入日志。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -287,6 +315,13 @@ Phase 3.3 基于 Prometheus HTTP API（`/api/v1/query`、`/api/v1/query_range`�
 | `prometheus.password` | `OPSFLOW_PROMETHEUS_PASSWORD` | 空 |
 | `prometheus.bearer_token` | `OPSFLOW_PROMETHEUS_BEARER_TOKEN` | 空（与 username 互斥） |
 | `prometheus.timeout_seconds` | `OPSFLOW_PROMETHEUS_TIMEOUT_SECONDS` | `10` |
+| `jenkins.enabled` | `OPSFLOW_JENKINS_ENABLED` | `false` |
+| `jenkins.url` | `OPSFLOW_JENKINS_URL` | 空（启用时必须设置） |
+| `jenkins.username` | `OPSFLOW_JENKINS_USERNAME` | 空 |
+| `jenkins.api_token` | `OPSFLOW_JENKINS_API_TOKEN` | 空（与 username 同时设置或同时留空） |
+| `jenkins.webhook_secret` | `OPSFLOW_JENKINS_WEBHOOK_SECRET` | 空（Webhook 端点不启用） |
+| `jenkins.timeout_seconds` | `OPSFLOW_JENKINS_TIMEOUT_SECONDS` | `10` |
+| `jenkins.max_log_bytes` | `OPSFLOW_JENKINS_MAX_LOG_BYTES` | `65536` |
 
 支持的日志级别：`debug`、`info`、`warn`、`error`。  
 支持的日志格式：`json`、`text`。
@@ -322,11 +357,13 @@ opsflow/
 │   ├── config/
 │   ├── database/
 │   ├── executor/
+│   ├── jenkinsclient/
 │   ├── k8sclient/
 │   ├── model/
 │   ├── promclient/
 │   ├── repository/
 │   ├── tools/
+│   │   ├── jenkins/
 │   │   ├── kubernetes/
 │   │   ├── mock/
 │   │   └── prometheus/
@@ -347,7 +384,8 @@ opsflow/
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
 - 尚未实现 HTTP 鉴权、工作流更新/删除接口、分页与持久化 ID 序列生成器；405 响应由标准库路由生成（纯文本），非 JSON。
+- Jenkins Webhook 仅接收与校验来源，不持久化事件、不触发工作流自动联动（Day 14 计划）。
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
-- Kubernetes / Prometheus 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用，或 `prometheus.enabled: true` 但 URL 无效时服务启动报错退出。
-- 未注册工具的 run 会失败（业务错误，不重试）；Jenkins 工具将在后续阶段接入。
-- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 工具仅通过 `httptest.Server` 验证，尚未在真实 Prometheus 实例查询。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。
+- Kubernetes / Prometheus / Jenkins 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用、`prometheus.enabled: true` 但 URL 无效，或 `jenkins.enabled: true` 但 URL 无效时服务启动报错退出。
+- 未注册工具的 run 会失败（业务错误，不重试）。
+- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 与 Jenkins 工具仅通过 `httptest.Server` 验证，尚未在真实实例查询。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

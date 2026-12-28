@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段三 运维工具集成
-- 当前任务：Phase 3.3 Prometheus 接入（已完成）
+- 当前任务：Phase 3.4 Jenkins 接入（已完成）
 - 最后完成日期：2026-12-28
-- Git Commit：e5b0790bdc365e48e4e1a3e4be66c7dff9bda5bf
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -126,6 +126,14 @@
 - [x] 扩展 `config.PrometheusConfig`（enabled / url / username / password / bearer_token / timeout_seconds）与 `OPSFLOW_PROMETHEUS_*` 覆盖；`cmd/server` 在 `prometheus.enabled: true` 时初始化客户端并注册工具，失败则启动报错退出
 - [x] 编写 `httptest.Server` 测试（三类重点指标、Query/QueryRange 解析、模板渲染与转义、空结果、超时、认证头、HTTP 错误分类与配置校验）
 
+### Phase 3.4 Jenkins 接入
+
+- [x] 新增 `internal/jenkinsclient`：基于标准库 `net/http` 的 Jenkins REST API 客户端（Job / Build / ConsoleText），Basic Auth、folder 路径逐段转义、默认超时与调用方 deadline 覆盖、日志长度尾部截断、统一 `ToolError` 错误映射；凭据不写入日志与错误信息
+- [x] 新增 `internal/tools/jenkins`：`jenkins.job_status`、`jenkins.build_status`、`jenkins.build_log` 与 `RegisterAll`；`build_number` 省略时自动查 Job 的 `lastBuildNumber`；`max_bytes` 覆盖默认日志上限（1 MiB 封顶）
+- [x] 新增 `internal/api/handler/jenkins.go`：`POST /api/v1/webhooks/jenkins`，HMAC-SHA256（`X-Hub-Signature-256`）常量时间签名校验、1 MiB 请求体上限、事件摘要响应；`router.New` 追加 webhooks 参数
+- [x] 扩展 `config.JenkinsConfig`（enabled / url / username / api_token / webhook_secret / timeout_seconds / max_log_bytes）与 `OPSFLOW_JENKINS_*` 覆盖；`cmd/server` 在 `jenkins.enabled: true` 时初始化客户端并注册工具，Webhook handler 始终挂载（未配置 secret 时 503）
+- [x] 编写 `httptest.Server` 测试（客户端、3 个工具、Build Number 关联、日志截断、凭据错误与分类、Webhook 签名校验与载荷校验、配置校验）
+
 ## 进行中
 
 - [ ] 无
@@ -137,7 +145,8 @@
 - [ ] 真实 PostgreSQL 上的集成测试执行
 - [ ] 在真实 K3s 集群验证 Kubernetes 工具（本机无 kubeconfig / kubectl / k3s）
 - [ ] 在真实 Prometheus 实例验证查询（本机无 prometheus、9090 未监听）
-- [ ] 接入 Jenkins 工具
+- [ ] 在真实 Jenkins 实例验证 Job/Build 查询（本机无 Jenkins）
+- [ ] 三工具工作流集成测试（Phase 3.5 / Day 14）
 
 ## 测试结果
 
@@ -153,6 +162,10 @@
   - `internal/promclient`：7 个测试（配置校验、Query vector/scalar/string/空结果、QueryRange matrix、认证头、错误分类 10 子用例、取消与 deadline 覆盖、畸形响应）
   - `internal/tools/prometheus`：7 个测试（注册、模板渲染与转义、三类重点指标、输入选项与 NaN 序列化、QueryRange、错误分类、超时覆盖、模板注入防护）
   - `internal/config`：新增 `TestPrometheusDefaultsAndOverrides`、`TestPrometheusInvalidConfig`
+  - `internal/jenkinsclient`：5 个测试（配置校验、Job/Build/ConsoleText 与 folder 转义、日志尾部截断、ParseBuildNumber、错误分类 8 子用例、deadline 覆盖）
+  - `internal/tools/jenkins`：6 个测试（注册、Job/Build/Log 工具、Build Number 自动关联、日志截断、输入校验、凭据错误与分类、畸形 JSON）
+  - `internal/api/handler`：新增 5 个 Webhook 测试（合法签名、6 类非法签名、未配置 503、方法/载荷校验、超限 413）
+  - `internal/config`：新增 `TestJenkinsDefaultsAndOverrides`、`TestJenkinsInvalidConfig`
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -168,7 +181,8 @@
 - `405 Method Not Allowed` 由 Go 1.22 `http.ServeMux` 生成（纯文本），其余错误统一为 JSON `{"error":"..."}`。
 - 本机无 kubeconfig / kubectl / k3s 且 6443 未监听，Phase 3.1 / 3.2 使用 client-go `fake` clientset 做故障注入验证，未做真实 K3s 集群读取或真实故障注入。
 - 本机无 prometheus 且 9090 未监听，Phase 3.3 使用 `httptest.Server` 做真实 HTTP 层验证，未对真实 Prometheus 实例查询；未引入 Prometheus Go client，直接用标准库 `net/http` 调用其 HTTP API（符合 Day 12「不引入复杂查询框架」）。
+- 本机无 Jenkins，Phase 3.4 使用 `httptest.Server` 模拟 Jenkins REST API 做验证，未对真实 Jenkins 实例查询；Webhook 使用 HMAC-SHA256 签名校验来源，仅接收事件，不触发构建、不持久化。
 
 ## 下一步
 
-- Phase 3.4：Jenkins 接入（配置地址与认证、Job/Build 查询、构建状态与日志、Webhook 接收与来源校验）。
+- Phase 3.5：集成测试（K8s / Prometheus / Jenkins 三工具工作流统一调度、超时、凭据错误、无结果、资源不存在）。

@@ -42,3 +42,18 @@ prometheus:
   password: ""
   bearer_token: ""
   timeout_seconds: 10
+
+jenkins:
+  # Register Jenkins read-only tools only when enabled.
+  enabled: false
+  # Jenkins base URL, e.g. http://127.0.0.1:8080.
+  url: ""
+  # Optional basic auth: username + API Token (set both or neither).
+  # Prefer OPSFLOW_JENKINS_API_TOKEN over writing the token in this file.
+  username: ""
+  api_token: ""
+  # Shared secret for X-Hub-Signature-256 webhook verification; empty disables the endpoint.
+  webhook_secret: ""
+  timeout_seconds: 10
+  # Console log tail limit in bytes (clamped to 1 MiB).
+  max_log_bytes: 65536

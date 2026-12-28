@@ -28,3 +28,12 @@ prometheus:
   password: ""
   bearer_token: ""
   timeout_seconds: 10
+
+jenkins:
+  enabled: false
+  url: ""
+  username: ""
+  api_token: ""
+  webhook_secret: ""
+  timeout_seconds: 10
+  max_log_bytes: 65536

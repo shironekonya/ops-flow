@@ -217,7 +217,7 @@ func newAPIEnv(t *testing.T, registry *tools.ToolRegistry) *apiEnv {
 
 	api := handler.NewWorkflowHandler(logger, wfStore, runStore, stepStore, w)
 	return &apiEnv{
-		server: router.New(logger, api),
+		server: router.New(logger, api, nil),
 		worker: w,
 		wf:     wfStore,
 		runs:   runStore,
@@ -493,7 +493,7 @@ func TestAPIValidationAndErrors(t *testing.T) {
 
 func TestAPIWithoutDatabaseReturns503(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := router.New(logger, nil)
+	srv := router.New(logger, nil, nil)
 
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/api/v1/workflows"},
