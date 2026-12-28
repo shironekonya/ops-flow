@@ -233,6 +233,8 @@ func defaultPromHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"0.0125"]}]}}`)
 	case strings.Contains(query, "container_cpu_usage_seconds_total"):
 		writeJSON(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"0.42"]}]}}`)
+	case strings.Contains(query, "container_memory_working_set_bytes"):
+		writeJSON(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"128"]}]}}`)
 	default:
 		writeJSON(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 	}

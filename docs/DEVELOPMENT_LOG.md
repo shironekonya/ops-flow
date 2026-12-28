@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段四 发布验证工作流
-- 当前任务：Phase 4.2 Kubernetes 发布检查（已完成）
+- 当前任务：Phase 4.3 Prometheus 指标验证（已完成）
 - 最后完成日期：2026-12-28
-- Git Commit：cdfa92e71b55ff5df1da12804b16bb62b355c2c2
+- Git Commit：（待提交）
 
 ## 已完成
 
@@ -159,6 +159,18 @@
 - [x] 扩展 `kubernetes.Tool`：新增可选 `validate` 与 `prepare` 上下文钩子；`release_check` 用 `timeout_seconds + 15s` 余量派生执行上下文，避免被客户端默认 10s 超时截断，step `timeout` 更短时以 step 为准
 - [x] 编写测试：单元测试 7 个（正常 Ready、副本不足超时、轮询后 Ready、重启阈值、Rollout stalled、期望副本为 0 与终止中 Pod、输入校验与错误分类），集成测试 2 个（经 `WorkflowExecutor` 调度 ready 与 timeout 场景）；`tools_test` 工具名列表同步加入 `kubernetes.release_check`
 
+### Phase 4.3 Prometheus 指标验证
+
+- [x] 新增 `prometheus.metrics_check` 工具（`internal/tools/prometheus/metrics_check.go`）：一次调用内对 `availability`（`up`）、`http_error_rate`、`cpu`、`memory` 四个核心指标多次采样并判定
+- [x] 新增内置模板 `container_memory_usage`（`sum(container_memory_working_set_bytes{...}) / 1048576`，单位 MiB）；`templates.go` 模板数由 3 增至 4
+- [x] 阈值配置：`thresholds.availability_min`（默认 `1`）、`http_error_rate_max`（默认 `0.05`）、`cpu_max`（默认 `1` core）、`memory_max_mib`（默认 `512` MiB）；支持 `model.JSONObject` / `map[string]any`，拒绝未知键、负数、非数值与 `availability_min > 1`
+- [x] 多次采样抗抖动：`samples`（默认 3，1～20）与 `sample_interval_seconds`（默认 2，0.001～3600）；每轮依次查询四个指标，取有限样本中位数与阈值比较，输出 `sample_values` / `min` / `max` / `mean` / `median` / `data_points` / `missing_samples`，单次尖峰不影响结果
+- [x] 发布前后基线对比：`baseline_time`（RFC3339 或 Unix 秒）或 `baseline_lookback_seconds`（二选一）在基线时刻查询各指标，输出 `value` / `delta` / `change_ratio` / `evaluated` / `degraded`；`baseline_tolerance` 启用相对变化硬性判定（max 指标超 `baseline*(1+ tol)` 或 availability 低于 `baseline*(1-tol)`），未配置时仅报告；基线无数据或基线为 0 跳过相对判定
+- [x] 无指标数据处理：空结果与 NaN/±Inf 记为缺失样本；指标全部样本缺失时 `status:"no_data"`、`value:null`、计入 `no_data_metrics` 且整体 `healthy:false`，不抛工具错误；`availability` 非有限序列按不可用计入分母；Prometheus API 错误仍按既有分类返回
+- [x] 输出结构沿用 `kubernetes.release_check` 风格：`healthy`、`status`（`passed`/`failed`/`no_data`）、`reason`、`metrics[].reason`（`ok`/`threshold_exceeded`/`baseline_degraded`/`no_data`）、`failed_metrics`、`no_data_metrics`、`summary`、`baseline`
+- [x] 扩展 `prometheus.Tool`：新增可选 `prepare` 上下文钩子；`metrics_check` 按「采样等待 + 最坏查询次数 × 单次查询超时 + 15s」派生执行上下文，单次查询仍应用 `timeout_seconds` 覆盖或客户端默认超时
+- [x] 编写测试：单元测试 8 组（健康默认值、阈值与自定义阈值/可用性不足、多次采样尖峰与多数超阈值/偶数中位数、无数据/NaN/混合失败、基线对比 6 个场景、lookback、输入校验 27 用例、API 错误分类），集成测试 2 个（YAML 经 `WorkflowExecutor` 调度含基线/阈值/标签场景、阈值失败 + 无数据结构化结果）；`TestRegisterAllAndToolNames` 与 `TestTemplatesRender` 同步更新，集成夹具 `defaultPromHandler` 增加内存查询分支
+
 ## 进行中
 
 - [ ] 无
@@ -201,6 +213,8 @@
   - `internal/integration`：新增 `TestWebhookTriggersWorkflowEndToEnd`（验签 Webhook → 触发 → Worker 执行 → 重复去重）
   - `internal/tools/kubernetes`：新增 7 个发布检查测试（正常 Ready、副本不足超时、轮询后 Ready、重启阈值、Rollout stalled、期望副本为 0 与终止中 Pod、输入校验与错误分类）
   - `internal/integration`：新增 `TestReleaseCheckThroughWorkflow`、`TestReleaseCheckTimesOutThroughWorkflow`
+  - `internal/tools/prometheus`：新增 8 组指标验证测试（健康默认值、阈值/自定义阈值、多次采样中位数抗尖峰、无数据/NaN/混合失败、基线对比 6 场景、基线 lookback、输入校验 27 用例、API 错误分类）；`TestRegisterAllAndToolNames` 与 `TestTemplatesRender`（4 模板）同步更新
+  - `internal/integration`：新增 `TestMetricsCheckThroughWorkflow`、`TestMetricsCheckFailureThroughWorkflow`
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -222,7 +236,8 @@
 - Phase 4.1 去重依赖 `release_events` 表；本机无真实 PostgreSQL，Repository 的 `ON CONFLICT DO NOTHING` 原子性未做真实数据库验证（测试用内存实现）。服务启动时的 `release` 配置校验已冒烟验证。
 - Phase 4.2 发布检查为请求内无状态轮询，使用 fake clientset 与短间隔（10～20ms）验证；本机无真实 K3s 集群，未做真实滚动发布期间的轮询验证。
 - `kubernetes.release_check` 的等待超时返回结构化失败（`healthy:false`）而非工具错误，避免 executor 重试把等待时间翻倍，也便于 Phase 4.4 汇总诊断；仅当工作流 step `timeout` 更短时才以超时错误结束。
+- Phase 4.3 指标验证使用 `httptest.Server` 验证多次采样、基线时间查询与无数据场景，未在真实 Prometheus 实例验证；`metrics_check` 阈值/基线均为确定性规则（中位数聚合、无量纲百分比容忍度），无指标数据计入 `no_data` 并判 `healthy:false`，基线为 0 或无数据时不参与相对判定；结果不持久化，交由 Phase 4.4 汇总。
 
 ## 下一步
 
-- Phase 4.3：Prometheus 指标验证（应用可用性、HTTP 错误率、CPU、内存，阈值配置，发布前后基线对比，多次采样，无指标数据处理）。
+- Phase 4.4：健康结果判断（定义健康检查结果模型，汇总 Kubernetes / Prometheus 检查结果，设定硬性失败条件，实现成功/失败判定，生成结构化诊断报告，持久化检查结果）。

@@ -11,9 +11,10 @@ import (
 
 // Built-in PromQL template names.
 const (
-	TemplateUp            = "up"
-	TemplateHTTPErrorRate = "http_error_rate"
-	TemplateContainerCPU  = "container_cpu_usage"
+	TemplateUp              = "up"
+	TemplateHTTPErrorRate   = "http_error_rate"
+	TemplateContainerCPU    = "container_cpu_usage"
+	TemplateContainerMemory = "container_memory_usage"
 )
 
 // Template describes a reusable PromQL expression.
@@ -43,6 +44,12 @@ var templateDefs = []Template{
 		Name:        TemplateContainerCPU,
 		Description: "Total container CPU usage rate over the last 5 minutes",
 		PromQL:      `sum(rate(container_cpu_usage_seconds_total{{selector .}}[5m]))`,
+		Vars:        []string{"namespace", "pod", "container", "deployment"},
+	},
+	{
+		Name:        TemplateContainerMemory,
+		Description: "Total container working set memory in MiB",
+		PromQL:      `sum(container_memory_working_set_bytes{{selector .}}) / 1048576`,
 		Vars:        []string{"namespace", "pod", "container", "deployment"},
 	},
 }

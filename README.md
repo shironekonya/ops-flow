@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API）、阶段三的 **Phase 3.1～3.5**（Kubernetes / Prometheus / Jenkins 接入、故障识别、集成测试），以及阶段四的 **Phase 4.1：发布事件接入**、**Phase 4.2：Kubernetes 发布检查**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API）、阶段三的 **Phase 3.1～3.5**（Kubernetes / Prometheus / Jenkins 接入、故障识别、集成测试），以及阶段四的 **Phase 4.1：发布事件接入**、**Phase 4.2：Kubernetes 发布检查**、**Phase 4.3：Prometheus 指标验证**。
 
 ## 当前能力
 
@@ -22,12 +22,13 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - 工作流 HTTP API：7 个端点覆盖创建、查询、提交执行、步骤查询与取消
 - Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`、`kubernetes.release_check`（轮询等待发布就绪）
 - Kubernetes 故障识别：7 类异常信号（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本数不足、Deployment 发布失败）与聚合诊断
-- Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`，含 PromQL 模板、查询超时与结果归一化
+- Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`、`prometheus.metrics_check`，含 PromQL 模板、查询超时、结果归一化与发布指标验证
 - Jenkins 只读查询工具（基于 REST API）：`jenkins.job_status`、`jenkins.build_status`、`jenkins.build_log`，含 Build Number 自动关联与日志长度截断
 - Jenkins Webhook 接收端点：`POST /api/v1/webhooks/jenkins`，基于 HMAC-SHA256 签名校验来源
 - 集成测试：一份 YAML 工作流串联三类工具，验证统一调度与异常透传；含可选真实基础设施测试套件
 - 发布事件接入：从已验签的 Jenkins Webhook 提取 Job/Build/应用/环境，关联工作流并自动触发，基于 `release_events` 去重键实现幂等
 - 发布检查：`kubernetes.release_check` 轮询 Deployment 直到副本数、Pod Ready、容器重启次数与 Rollout 状态全部满足，支持可配置的轮询间隔与等待超时
+- 指标验证：`prometheus.metrics_check` 多次采样应用可用性、HTTP 错误率、CPU、内存，按可配置阈值判定，支持发布前后基线对比与无指标数据识别
 - SIGINT / SIGTERM 优雅关闭
 
 当前仓库不包含审批与回滚；Kubernetes / Prometheus / Jenkins 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）、`prometheus.enabled: true`（配置 `prometheus.url`）与 `jenkins.enabled: true`（配置 `jenkins.url`）；Webhook 端点需配置 `jenkins.webhook_secret` 才可用，自动触发工作流需 `release.enabled: true`。
@@ -262,21 +263,41 @@ Phase 3.1～3.2 基于 client-go 实现了 5 个只读查询工具，Phase 4.2 �
 - 资源不存在、权限不足等 API 错误仍按既有分类返回；仅做只读检查，不自动修复或重启任何资源。
 - 测试使用 fake clientset 覆盖正常 Ready、副本不足超时、轮询后变为 Ready、重启次数超阈值、Rollout stalled、期望副本为 0、终止中 Pod 忽略、输入校验与错误分类；并在集成测试中经 `WorkflowExecutor` 调度验证，尚未在真实 K3s 集群验证。
 
-## Prometheus 工具（Phase 3.3）
+## Prometheus 工具（Phase 3.3 / 4.3）
 
-Phase 3.3 基于 Prometheus HTTP API（`/api/v1/query`、`/api/v1/query_range`）实现了 2 个只读工具（位于 `internal/promclient` 与 `internal/tools/prometheus`），统一返回 snake_case 的 `map[string]any`：
+Phase 3.3 基于 Prometheus HTTP API（`/api/v1/query`、`/api/v1/query_range`）实现了 2 个只读工具，Phase 4.3 追加发布指标验证工具（位于 `internal/promclient` 与 `internal/tools/prometheus`），统一返回 snake_case 的 `map[string]any`：
 
 | 工具 | 输入 | 输出要点 |
 | --- | --- | --- |
 | `prometheus.query` | `query` 或 `template`（二选一）、`time`、`template_vars`、`timeout_seconds` | `query`、`result_type`、`result`、`count`、`timestamp` |
 | `prometheus.query_range` | `query` 或 `template`、`start`、`end`、`step`、`template_vars`、`timeout_seconds` | 同上并含 `start`、`end`、`step` |
+| `prometheus.metrics_check` | `namespace`、`labels`、`thresholds`、`samples`、`sample_interval_seconds`、`baseline_time` / `baseline_lookback_seconds`、`baseline_tolerance`、`timeout_seconds` | `healthy`、`status`、`reason`、`metrics`（每项含采样统计、阈值/基线判定与 `reason`）、`failed_metrics`、`no_data_metrics`、`summary`、`baseline` |
 
 - `result` 为归一化序列数组，每项含 `metric`（标签映射）与 `values`（`timestamp` / `value` 采样点数组）；`vector` 每序列 1 点、`matrix` 每序列多点，另支持 `scalar` / `string`。非有限值（NaN、±Inf）以字符串返回，保证 JSON 可序列化。
 - `time` / `start` / `end` 支持 RFC3339 或 Unix 秒；`step` 为 Prometheus 时长（如 `15s`、`1m`）。`timeout_seconds` 可覆盖客户端默认超时。
-- 内置 PromQL 模板（`internal/tools/prometheus/templates.go`）：`up`、`http_error_rate`、`container_cpu_usage`，可通过 `template_vars` 注入标签过滤（标签名校验、值转义防注入）。例如 `{"template":"http_error_rate","template_vars":{"namespace":"ops"}}`。
+- 内置 PromQL 模板（`internal/tools/prometheus/templates.go`）：`up`、`http_error_rate`、`container_cpu_usage`、`container_memory_usage`（working set 内存，单位 MiB），可通过 `template_vars` 注入标签过滤（标签名校验、值转义防注入）。例如 `{"template":"http_error_rate","template_vars":{"namespace":"ops"}}`。
 - 认证支持 Basic（`username` / `password`）或 Bearer（`bearer_token`），二者互斥。
 - 错误映射：`400` 归为业务错误（`CategoryInvalidInput`，不重试）；`401` / `403` / `404` 归为业务错误（`CategoryExecution`，不重试）；请求超时、`408` / `504` 归为系统错误（`CategoryTimeout`，可重试）；`429` / `5xx` 与网络错误归为 `CategoryInternal`（可重试）。
 - 测试使用 `httptest.Server` 覆盖三类重点指标、Query/QueryRange 解析、模板渲染与转义、空结果、超时、认证头与 HTTP 错误分类；尚未在真实 Prometheus 实例验证。
+
+### 指标验证（Phase 4.3）
+
+`prometheus.metrics_check` 在一次调用内对发布后的应用做多次采样，按阈值与可选基线判定指标健康情况，输出结构化结果（`healthy`、`status`、`failed_metrics`、`no_data_metrics`），不抛业务错误，便于 Phase 4.4 汇总：
+
+| 指标 | 模板 / 单位 | 默认阈值 | 判定 |
+| --- | --- | --- | --- |
+| `availability` | `up` / `ratio` | `availability_min: 1` | 可用实例数 / 实例总数 ≥ 阈值 |
+| `http_error_rate` | `http_error_rate` / `ratio` | `http_error_rate_max: 0.05` | 5xx 错误率 ≤ 阈值 |
+| `cpu` | `container_cpu_usage` / `cores` | `cpu_max: 1` | 5 分钟 CPU 使用核数 ≤ 阈值 |
+| `memory` | `container_memory_usage` / `MiB` | `memory_max_mib: 512` | working set 内存（MiB）≤ 阈值 |
+
+- 输入（均可由步骤 `config` 传入）：`namespace` 与 `labels`（标签过滤，`namespace` 会合并进标签）、`thresholds`（上述四个阈值键，未知键与非法值报 `invalid_input`）、`samples`（默认 3，范围 1～20）、`sample_interval_seconds`（默认 2，范围 0.001～3600）、`timeout_seconds`（单次查询超时覆盖）。
+- 多次采样：每轮依次查询四个指标，取有限样本的**中位数**与阈值比较（样本数为偶数时取中间两值均值），并输出 `sample_values`、`min`、`max`、`mean`、`median`、`data_points`、`missing_samples`；单次瞬时尖峰不会导致失败。
+- 基线对比：`baseline_time`（RFC3339 或 Unix 秒）或 `baseline_lookback_seconds`（相对当前时间回看，二选一）启用基线查询，每个指标在基线时刻查询一次，并在 `metrics[].baseline` 输出 `value`、`delta`、`change_ratio`、`evaluated`、`degraded`。可选 `baseline_tolerance`（相对变化容忍度，如 `0.2` 表示 20%）启用硬性对比：max 类指标超过 `baseline * (1 + tolerance)` 或 availability 低于 `baseline * (1 - tolerance)` 判 `baseline_degraded`；未配置容忍度时只报告不判定；基线无数据或基线为 0 时跳过相对判定并在结果中说明。
+- 无指标数据：查询返回空结果或非有限值（NaN/±Inf）不作为工具错误，该样本记为缺失；若某指标所有样本均缺失，标记 `status: "no_data"`、`value: null`，计入 `no_data_metrics` 且整体 `healthy: false`；`availability` 中非有限序列按不可用计入分母。Prometheus API 错误仍按既有分类返回（5xx 可重试）。
+- 整体 `status`：`passed`（全部通过）、`failed`（存在阈值或基线失败）、`no_data`（无失败但存在无数据指标）；`metrics[].reason` 为 `ok` / `threshold_exceeded` / `baseline_degraded` / `threshold_exceeded,baseline_degraded` / `no_data`。阈值判定与基线判定均为确定性规则，不引入动态阈值或机器学习。
+- 执行上下文按「采样等待 + 最坏查询次数 × 单次查询超时 + 15s」派生，step `timeout` 更短时以 step 为准；仅做只读查询。
+- 测试覆盖阈值内/超阈值、自定义阈值、多次采样抗尖峰（中位数）、无数据/NaN、基线对比（恶化/容忍内/可用性下降/基线无数据/零基线/仅报告）、lookback、输入校验与 API 错误分类；并在集成测试中经 `WorkflowExecutor` 验证，尚未在真实 Prometheus 实例验证。
 
 ## Jenkins 工具（Phase 3.4）
 
@@ -437,5 +458,6 @@ opsflow/
 - Kubernetes / Prometheus / Jenkins 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用、`prometheus.enabled: true` 但 URL 无效，或 `jenkins.enabled: true` 但 URL 无效时服务启动报错退出。
 - `release.enabled: true` 时需同时配置 `jenkins.webhook_secret` 与 `release.workflow_id` / `release.job_workflows`；发布事件去重依赖 `release_events` 表（需应用 `000005` Migration）。
 - `kubernetes.release_check` 为请求内无状态轮询，不持久化轮询进度、不做自动修复；等待超时以 `healthy: false` 结构化结果返回，需由后续健康判定（Phase 4.4）决定整条发布工作流的结论。
+- `prometheus.metrics_check` 使用固定指标的确定性阈值与中位数聚合，不做动态阈值或告警规则管理；无指标数据按 `no_data` 计入不健康，基线对比仅在配置 `baseline_tolerance` 且基线非 0 时参与失败判定；结果不持久化，同样交由 Phase 4.4 汇总。
 - 未注册工具的 run 会失败（业务错误，不重试）。
 - Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 与 Jenkins 工具及集成测试仅通过 `httptest.Server` 验证，尚未在真实实例查询；可选真实基础设施测试套件需 `OPSFLOW_INTEGRATION_*` 环境变量启用。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

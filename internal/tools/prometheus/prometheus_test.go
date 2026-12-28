@@ -26,7 +26,7 @@ func TestRegisterAllAndToolNames(t *testing.T) {
 	if err := promtools.RegisterAll(registry, client); err != nil {
 		t.Fatalf("RegisterAll: %v", err)
 	}
-	want := []string{promtools.Query, promtools.QueryRange}
+	want := []string{promtools.MetricsCheck, promtools.Query, promtools.QueryRange}
 	got := registry.Names()
 	if len(got) != len(want) {
 		t.Fatalf("registered tools = %v, want %v", got, want)
@@ -65,6 +65,8 @@ func TestTemplatesRender(t *testing.T) {
 		},
 		{"container_cpu_usage", nil, `sum(rate(container_cpu_usage_seconds_total[5m]))`},
 		{"container_cpu_usage", map[string]string{"namespace": "ops", "pod": "api-1"}, `sum(rate(container_cpu_usage_seconds_total{namespace="ops",pod="api-1"}[5m]))`},
+		{"container_memory_usage", nil, `sum(container_memory_working_set_bytes) / 1048576`},
+		{"container_memory_usage", map[string]string{"namespace": "ops", "pod": "api-1"}, `sum(container_memory_working_set_bytes{namespace="ops",pod="api-1"}) / 1048576`},
 	}
 	for _, tc := range cases {
 		got, err := promtools.Render(tc.name, tc.vars)
@@ -90,8 +92,8 @@ func TestTemplatesRender(t *testing.T) {
 	if escaped != `up{pod="a\"b\\c"}` {
 		t.Errorf("escaped promql = %q", escaped)
 	}
-	if len(promtools.Templates()) != 3 {
-		t.Errorf("Templates() count = %d, want 3", len(promtools.Templates()))
+	if len(promtools.Templates()) != 4 {
+		t.Errorf("Templates() count = %d, want 4", len(promtools.Templates()))
 	}
 }
 

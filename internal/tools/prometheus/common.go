@@ -19,12 +19,18 @@ import (
 
 // ToolNames are the tool names exposed by this package.
 const (
-	Query      = "prometheus.query"
-	QueryRange = "prometheus.query_range"
+	Query        = "prometheus.query"
+	QueryRange   = "prometheus.query_range"
+	MetricsCheck = "prometheus.metrics_check"
 )
 
 // runFunc is the implementation of one Prometheus tool.
 type runFunc func(ctx context.Context, client *promclient.Client, input map[string]any) (map[string]any, error)
+
+// contextFunc derives the execution context for a tool call. It lets
+// multi-sample tools (such as metrics checks) request a deadline larger than
+// the default per-query timeout.
+type contextFunc func(ctx context.Context, input map[string]any) (context.Context, context.CancelFunc)
 
 // Tool adapts a Prometheus query function to tools.Tool and tools.InputValidator.
 type Tool struct {
@@ -32,6 +38,7 @@ type Tool struct {
 	desc     string
 	client   *promclient.Client
 	validate func(map[string]any) error
+	prepare  contextFunc
 	run      runFunc
 }
 
@@ -60,9 +67,15 @@ func (t *Tool) Execute(ctx context.Context, input map[string]any) (map[string]an
 	if err := t.ValidateInput(input); err != nil {
 		return nil, invalidInput(t.name, err.Error())
 	}
-	ctx, cancel := queryContext(ctx, t.client, input)
+	var runCtx context.Context
+	var cancel context.CancelFunc
+	if t.prepare != nil {
+		runCtx, cancel = t.prepare(ctx, input)
+	} else {
+		runCtx, cancel = queryContext(ctx, t.client, input)
+	}
 	defer cancel()
-	output, err := t.run(ctx, t.client, input)
+	output, err := t.run(runCtx, t.client, input)
 	if err != nil {
 		return nil, t.client.WrapError(t.name, t.name, err)
 	}
@@ -80,6 +93,14 @@ func RegisterAll(registry *tools.ToolRegistry, client *promclient.Client) error 
 	all := []*Tool{
 		{name: Query, desc: "Run an instant Prometheus PromQL query", client: client, validate: validateQuery, run: instantQuery},
 		{name: QueryRange, desc: "Run a range Prometheus PromQL query", client: client, validate: validateQueryRange, run: rangeQuery},
+		{
+			name:     MetricsCheck,
+			desc:     "Sample availability, HTTP error rate, CPU and memory metrics and judge them against thresholds and an optional pre-release baseline",
+			client:   client,
+			validate: validateMetricsCheckInput(client),
+			prepare:  prepareMetricsCheckContext(client),
+			run:      metricsCheck,
+		},
 	}
 	for _, tool := range all {
 		if err := registry.Register(tool); err != nil {
