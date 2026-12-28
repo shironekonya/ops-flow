@@ -2,7 +2,7 @@
 
 本文件描述 OpsFlow 服务端与迁移命令的部署步骤，覆盖环境准备、构建产物、PostgreSQL 初始化、配置与凭据、外部系统权限、systemd 托管、反向代理、验收、升级回滚与故障排查。
 
-> 说明：仓库目前对 Kubernetes / Prometheus / Jenkins / PostgreSQL 的行为主要通过 fake clientset、`httptest.Server` 与内存存储验证（见 README「已知限制」）。下文的运行方式与代码实现（`cmd/server`、`cmd/migrate`、`internal/config`）一致，但首次上线请在测试环境按「验收」一节逐项确认。
+> 说明：仓库目前对 Kubernetes / Prometheus / Jenkins / PostgreSQL 的行为主要通过 fake clientset、`httptest.Server` 与内存存储验证（见 [REFERENCE.md](REFERENCE.md)「已知限制」）。下文的运行方式与代码实现（`cmd/server`、`cmd/migrate`、`internal/config`）一致，但首次上线请在测试环境按「验收」一节逐项确认。
 
 ## 1. 部署拓扑
 
@@ -230,7 +230,7 @@ OPSFLOW_JENKINS_WEBHOOK_SECRET=<random-secret>
 - `database.max_idle_conns > database.max_open_conns`；超时/连接数等正整数项 `<= 0`；`log.level` 不在 `debug/info/warn/error`；`log.format` 不在 `json/text`。
 - 环境变量中的整型/布尔值格式错误，或字符串项为空。
 
-全部字段与对应环境变量见 README「配置」一节。
+全部字段与对应环境变量见 [REFERENCE.md](REFERENCE.md)「配置」一节。
 
 ### 6.3 关于 Worker 并发
 
@@ -509,7 +509,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/webhooks/jenkins \
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
-| 启动报 `invalid config "...": ...` | YAML 字段名拼写错误（未知字段会被拒绝）或配置组合非法 | 对照第 6.2 节与 README「配置」表修正 |
+| 启动报 `invalid config "...": ...` | YAML 字段名拼写错误（未知字段会被拒绝）或配置组合非法 | 对照第 6.2 节与 [REFERENCE.md](REFERENCE.md)「配置」表修正 |
 | 启动报 `apply environment overrides: ...` | 环境变量整型/布尔值格式错误或字符串为空 | 检查 `opsflow.env` 中对应变量 |
 | 启动报 `ping postgres: ...` | DSN 错误、密码未 URL 编码、网络/防火墙、数据库未启动 | 用 `psql` 以同一 DSN 验证；服务不做重试，依赖 systemd 重启 |
 | 启动报 `initialize kubernetes client` | kubeconfig 路径不可读、内容无效、未登录集群 | 用 `kubectl --kubeconfig ... get pods -n <ns>` 以同一用户验证 |
@@ -522,7 +522,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/webhooks/jenkins \
 | Webhook 返回 `503` | `jenkins.webhook_secret` 未配置 | 设置 `OPSFLOW_JENKINS_WEBHOOK_SECRET` 并重启 |
 | Webhook 返回 `401` | Secret 不一致、签名头缺失/格式错误、代理改写了请求体 | 核对两端 Secret 与原始字节；确认未做 JSON 重编码或添加换行 |
 | Webhook 返回 `413` | 请求体超过 1 MiB | 检查 Jenkins Webhook 载荷，或在反代限制 `client_max_body_size` |
-| Webhook 返回 `400` | 载荷缺少 Job 名或正整数 `build.number` | 对照第 7.4 节与 README「发布事件接入」检查载荷字段 |
+| Webhook 返回 `400` | 载荷缺少 Job 名或正整数 `build.number` | 对照第 7.4 节与 [REFERENCE.md](REFERENCE.md)「发布事件接入」检查载荷字段 |
 | Webhook 返回 `500` | 触发工作流失败（如 `workflow_id` 指向的工作流不存在或已禁用、数据库写入失败） | 查看日志中 `trigger workflow from release event`；去重占位已回滚，修复后可重投 |
 | Webhook 返回 `200` 但 `triggered:false` | 构建状态不匹配 `release.trigger_on_status`，或事件重复 | 查看响应中 `reason` 与 `duplicate` 字段 |
 | 重启后原有 run 变成 `FAILED` | 上次进程异常退出遗留 `RUNNING`，启动恢复逻辑将其标记失败且不自动重跑 | 重新提交该 run |
