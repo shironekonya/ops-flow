@@ -25,6 +25,7 @@ type Config struct {
 	Log        LogConfig        `yaml:"log"`
 	Database   DatabaseConfig   `yaml:"database"`
 	Kubernetes KubernetesConfig `yaml:"kubernetes"`
+	Prometheus PrometheusConfig `yaml:"prometheus"`
 }
 
 // ServerConfig contains HTTP server settings.
@@ -60,6 +61,17 @@ type KubernetesConfig struct {
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
+// PrometheusConfig contains Prometheus HTTP API client settings.
+// Tools are registered only when Enabled is true.
+type PrometheusConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	URL            string `yaml:"url"`
+	Username       string `yaml:"username"`
+	Password       string `yaml:"password"`
+	BearerToken    string `yaml:"bearer_token"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
 // Default returns the built-in baseline configuration.
 func Default() Config {
 	return Config{
@@ -84,6 +96,14 @@ func Default() Config {
 			Enabled:        false,
 			Kubeconfig:     "",
 			Namespace:      "",
+			TimeoutSeconds: 10,
+		},
+		Prometheus: PrometheusConfig{
+			Enabled:        false,
+			URL:            "",
+			Username:       "",
+			Password:       "",
+			BearerToken:    "",
 			TimeoutSeconds: 10,
 		},
 	}
@@ -163,6 +183,23 @@ func applyEnv(cfg *Config) error {
 		}},
 		{"OPSFLOW_KUBERNETES_TIMEOUT_SECONDS", func(v string) error {
 			return setPositiveIntField(&cfg.Kubernetes.TimeoutSeconds, "kubernetes.timeout_seconds", v)
+		}},
+		{"OPSFLOW_PROMETHEUS_ENABLED", func(v string) error { return setBoolField(&cfg.Prometheus.Enabled, "prometheus.enabled", v) }},
+		{"OPSFLOW_PROMETHEUS_URL", func(v string) error {
+			return setStringAllowEmpty(&cfg.Prometheus.URL, "prometheus.url", v)
+		}},
+		{"OPSFLOW_PROMETHEUS_USERNAME", func(v string) error {
+			return setStringAllowEmpty(&cfg.Prometheus.Username, "prometheus.username", v)
+		}},
+		{"OPSFLOW_PROMETHEUS_PASSWORD", func(v string) error {
+			cfg.Prometheus.Password = v
+			return nil
+		}},
+		{"OPSFLOW_PROMETHEUS_BEARER_TOKEN", func(v string) error {
+			return setStringAllowEmpty(&cfg.Prometheus.BearerToken, "prometheus.bearer_token", v)
+		}},
+		{"OPSFLOW_PROMETHEUS_TIMEOUT_SECONDS", func(v string) error {
+			return setPositiveIntField(&cfg.Prometheus.TimeoutSeconds, "prometheus.timeout_seconds", v)
 		}},
 	}
 
@@ -247,6 +284,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Kubernetes.TimeoutSeconds <= 0 {
 		return errors.New("kubernetes.timeout_seconds must be greater than zero")
+	}
+	if c.Prometheus.TimeoutSeconds <= 0 {
+		return errors.New("prometheus.timeout_seconds must be greater than zero")
+	}
+	if c.Prometheus.Enabled && strings.TrimSpace(c.Prometheus.URL) == "" {
+		return errors.New("prometheus.url is required when prometheus.enabled is true")
+	}
+	if strings.TrimSpace(c.Prometheus.Username) != "" && strings.TrimSpace(c.Prometheus.BearerToken) != "" {
+		return errors.New("prometheus.username and prometheus.bearer_token are mutually exclusive")
 	}
 
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))

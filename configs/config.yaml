@@ -20,3 +20,11 @@ kubernetes:
   kubeconfig: ""
   namespace: ""
   timeout_seconds: 10
+
+prometheus:
+  enabled: false
+  url: ""
+  username: ""
+  password: ""
+  bearer_token: ""
+  timeout_seconds: 10

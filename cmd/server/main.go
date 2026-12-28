@@ -21,9 +21,11 @@ import (
 	"opsflow/internal/database"
 	"opsflow/internal/executor"
 	"opsflow/internal/k8sclient"
+	"opsflow/internal/promclient"
 	"opsflow/internal/repository"
 	"opsflow/internal/tools"
 	k8stools "opsflow/internal/tools/kubernetes"
+	promtools "opsflow/internal/tools/prometheus"
 	"opsflow/internal/worker"
 )
 
@@ -70,7 +72,7 @@ func run() (runErr error) {
 		}
 	}()
 
-	workflows, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Server.ShutdownTimeoutSeconds)
+	workflows, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Prometheus, cfg.Server.ShutdownTimeoutSeconds)
 	if err != nil {
 		return err
 	}
@@ -128,7 +130,7 @@ func run() (runErr error) {
 // buildWorkflowHandler assembles the workflow API dependencies when a database
 // is configured. Without a DB it returns a nil handler so the API endpoints
 // respond 503 while health probes remain available.
-func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, func() error, error) {
+func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, promCfg config.PrometheusConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, func() error, error) {
 	noop := func() error { return nil }
 	if db == nil {
 		return nil, noop, nil
@@ -161,6 +163,22 @@ func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.Kubern
 			return nil, noop, fmt.Errorf("register kubernetes tools: %w", err)
 		}
 		logger.Info("kubernetes tools registered", "tools", registry.Names())
+	}
+	if promCfg.Enabled {
+		client, err := promclient.New(promclient.Config{
+			URL:         promCfg.URL,
+			Username:    promCfg.Username,
+			Password:    promCfg.Password,
+			BearerToken: promCfg.BearerToken,
+			Timeout:     time.Duration(promCfg.TimeoutSeconds) * time.Second,
+		})
+		if err != nil {
+			return nil, noop, fmt.Errorf("initialize prometheus client: %w", err)
+		}
+		if err := promtools.RegisterAll(registry, client); err != nil {
+			return nil, noop, fmt.Errorf("register prometheus tools: %w", err)
+		}
+		logger.Info("prometheus tools registered", "tools", registry.Names())
 	}
 	stepExec, err := executor.NewStepExecutor(registry)
 	if err != nil {

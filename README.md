@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入** 与 **Phase 3.2：故障识别**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入**、**Phase 3.2：故障识别** 与 **Phase 3.3：Prometheus 接入**。
 
 ## 当前能力
 
@@ -22,9 +22,10 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - 工作流 HTTP API：7 个端点覆盖创建、查询、提交执行、步骤查询与取消
 - Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`
 - Kubernetes 故障识别：7 类异常信号（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本数不足、Deployment 发布失败）与聚合诊断
+- Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`，含 PromQL 模板、查询超时与结果归一化
 - SIGINT / SIGTERM 优雅关闭
 
-当前仓库不包含审批与回滚、Prometheus / Jenkins 集成；Kubernetes 工具默认不注册，需配置 `kubernetes.enabled: true` 并具备可用 kubeconfig。
+当前仓库不包含审批与回滚、Jenkins 集成；Kubernetes / Prometheus 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）与 `prometheus.enabled: true`（配置 `prometheus.url`）。
 
 ## 环境要求
 
@@ -235,6 +236,22 @@ Phase 3.1～3.2 基于 client-go 实现了 5 个只读工具（位于 `internal/
 
 `faults` 以追加方式进入 `pod_status`、`deployment_status`、`rollout_status`；`kubernetes.diagnose` 一次查询并汇总 Deployment 与全部 Pod 的故障，`healthy` 为 `fault_count == 0`。
 
+## Prometheus 工具（Phase 3.3）
+
+Phase 3.3 基于 Prometheus HTTP API（`/api/v1/query`、`/api/v1/query_range`）实现了 2 个只读工具（位于 `internal/promclient` 与 `internal/tools/prometheus`），统一返回 snake_case 的 `map[string]any`：
+
+| 工具 | 输入 | 输出要点 |
+| --- | --- | --- |
+| `prometheus.query` | `query` 或 `template`（二选一）、`time`、`template_vars`、`timeout_seconds` | `query`、`result_type`、`result`、`count`、`timestamp` |
+| `prometheus.query_range` | `query` 或 `template`、`start`、`end`、`step`、`template_vars`、`timeout_seconds` | 同上并含 `start`、`end`、`step` |
+
+- `result` 为归一化序列数组，每项含 `metric`（标签映射）与 `values`（`timestamp` / `value` 采样点数组）；`vector` 每序列 1 点、`matrix` 每序列多点，另支持 `scalar` / `string`。非有限值（NaN、±Inf）以字符串返回，保证 JSON 可序列化。
+- `time` / `start` / `end` 支持 RFC3339 或 Unix 秒；`step` 为 Prometheus 时长（如 `15s`、`1m`）。`timeout_seconds` 可覆盖客户端默认超时。
+- 内置 PromQL 模板（`internal/tools/prometheus/templates.go`）：`up`、`http_error_rate`、`container_cpu_usage`，可通过 `template_vars` 注入标签过滤（标签名校验、值转义防注入）。例如 `{"template":"http_error_rate","template_vars":{"namespace":"ops"}}`。
+- 认证支持 Basic（`username` / `password`）或 Bearer（`bearer_token`），二者互斥。
+- 错误映射：`400` 归为业务错误（`CategoryInvalidInput`，不重试）；`401` / `403` / `404` 归为业务错误（`CategoryExecution`，不重试）；请求超时、`408` / `504` 归为系统错误（`CategoryTimeout`，可重试）；`429` / `5xx` 与网络错误归为 `CategoryInternal`（可重试）。
+- 测试使用 `httptest.Server` 覆盖三类重点指标、Query/QueryRange 解析、模板渲染与转义、空结果、超时、认证头与 HTTP 错误分类；尚未在真实 Prometheus 实例验证。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -264,6 +281,12 @@ Phase 3.1～3.2 基于 client-go 实现了 5 个只读工具（位于 `internal/
 | `kubernetes.kubeconfig` | `OPSFLOW_KUBERNETES_KUBECONFIG` | 空（默认发现规则） |
 | `kubernetes.namespace` | `OPSFLOW_KUBERNETES_NAMESPACE` | 空（kubeconfig 上下文或 `default`） |
 | `kubernetes.timeout_seconds` | `OPSFLOW_KUBERNETES_TIMEOUT_SECONDS` | `10` |
+| `prometheus.enabled` | `OPSFLOW_PROMETHEUS_ENABLED` | `false` |
+| `prometheus.url` | `OPSFLOW_PROMETHEUS_URL` | 空（启用时必须设置） |
+| `prometheus.username` | `OPSFLOW_PROMETHEUS_USERNAME` | 空 |
+| `prometheus.password` | `OPSFLOW_PROMETHEUS_PASSWORD` | 空 |
+| `prometheus.bearer_token` | `OPSFLOW_PROMETHEUS_BEARER_TOKEN` | 空（与 username 互斥） |
+| `prometheus.timeout_seconds` | `OPSFLOW_PROMETHEUS_TIMEOUT_SECONDS` | `10` |
 
 支持的日志级别：`debug`、`info`、`warn`、`error`。  
 支持的日志格式：`json`、`text`。
@@ -301,10 +324,12 @@ opsflow/
 │   ├── executor/
 │   ├── k8sclient/
 │   ├── model/
+│   ├── promclient/
 │   ├── repository/
 │   ├── tools/
 │   │   ├── kubernetes/
-│   │   └── mock/
+│   │   ├── mock/
+│   │   └── prometheus/
 │   ├── worker/
 │   └── workflow/
 ├── configs/
@@ -323,6 +348,6 @@ opsflow/
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
 - 尚未实现 HTTP 鉴权、工作流更新/删除接口、分页与持久化 ID 序列生成器；405 响应由标准库路由生成（纯文本），非 JSON。
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
-- Kubernetes 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用时服务启动报错退出。
-- 未注册工具的 run 会失败（业务错误，不重试）；Prometheus / Jenkins 工具将在后续阶段接入。
-- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源或做真实故障注入；执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。
+- Kubernetes / Prometheus 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用，或 `prometheus.enabled: true` 但 URL 无效时服务启动报错退出。
+- 未注册工具的 run 会失败（业务错误，不重试）；Jenkins 工具将在后续阶段接入。
+- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 工具仅通过 `httptest.Server` 验证，尚未在真实 Prometheus 实例查询。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

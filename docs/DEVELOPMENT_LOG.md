@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段三 运维工具集成
-- 当前任务：Phase 3.2 Kubernetes 故障识别（已完成）
-- 最后完成日期：2026-12-25
-- Git Commit：0784855982adda8c956a617cbe44c885eb831fe3
+- 当前任务：Phase 3.3 Prometheus 接入（已完成）
+- 最后完成日期：2026-12-28
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -118,6 +118,14 @@
 - [x] 新增聚合诊断工具 `kubernetes.diagnose`：一次查询 Deployment/Pods/Events，输出 `healthy`、`fault_count`、`faults`、事件摘要，并加入 `RegisterAll`
 - [x] 编写故障注入测试（7 类故障、正常无故障、faults 字段接入、diagnose 聚合与校验）
 
+### Phase 3.3 Prometheus 接入
+
+- [x] 新增 `internal/promclient`：基于标准库 `net/http` 的 Prometheus HTTP API 客户端（`/api/v1/query`、`/api/v1/query_range`），支持 Basic / Bearer 认证、默认超时与调用方 deadline 覆盖、`vector`/`matrix`/`scalar`/`string` 结果归一化、统一 `ToolError` 错误映射
+- [x] 新增 `internal/tools/prometheus`：`prometheus.query`、`prometheus.query_range` 与 `RegisterAll`，统一 snake_case 返回、输入校验、非有限值 JSON 安全处理
+- [x] 新增 `templates.go`：内置 `up` / `http_error_rate` / `container_cpu_usage` 三个 PromQL 模板，`template_vars` 标签名校验与值转义防注入；`query` 与 `template` 二选一
+- [x] 扩展 `config.PrometheusConfig`（enabled / url / username / password / bearer_token / timeout_seconds）与 `OPSFLOW_PROMETHEUS_*` 覆盖；`cmd/server` 在 `prometheus.enabled: true` 时初始化客户端并注册工具，失败则启动报错退出
+- [x] 编写 `httptest.Server` 测试（三类重点指标、Query/QueryRange 解析、模板渲染与转义、空结果、超时、认证头、HTTP 错误分类与配置校验）
+
 ## 进行中
 
 - [ ] 无
@@ -128,7 +136,8 @@
 - [ ] `/readyz` 数据库健康检查
 - [ ] 真实 PostgreSQL 上的集成测试执行
 - [ ] 在真实 K3s 集群验证 Kubernetes 工具（本机无 kubeconfig / kubectl / k3s）
-- [ ] 接入 Prometheus / Jenkins 工具
+- [ ] 在真实 Prometheus 实例验证查询（本机无 prometheus、9090 未监听）
+- [ ] 接入 Jenkins 工具
 
 ## 测试结果
 
@@ -141,6 +150,9 @@
   - `internal/config`：新增 `TestKubernetesDefaultsAndOverrides`、`TestKubernetesInvalidConfig`
   - `internal/k8sclient`：6 个测试（kubeconfig 加载、默认值、错误分类 7 子用例、fake reactor）
   - `internal/tools/kubernetes`：原有 7 个 + Phase 3.2 新增 6 个测试（7 类故障注入、正常无故障、faults 字段接入、diagnose 聚合与校验）
+  - `internal/promclient`：7 个测试（配置校验、Query vector/scalar/string/空结果、QueryRange matrix、认证头、错误分类 10 子用例、取消与 deadline 覆盖、畸形响应）
+  - `internal/tools/prometheus`：7 个测试（注册、模板渲染与转义、三类重点指标、输入选项与 NaN 序列化、QueryRange、错误分类、超时覆盖、模板注入防护）
+  - `internal/config`：新增 `TestPrometheusDefaultsAndOverrides`、`TestPrometheusInvalidConfig`
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -155,7 +167,8 @@
 - `ApplyMigrations` 只执行 `*.up.sql`；Phase 2.3 追加的 `000002` 与 Phase 2.4 的 `000003` 原文件名均缺少 `.up` 后缀，Phase 2.4 已统一命名修复，未改动执行器代码。真实数据库上的 Migration 应用仍未验证（无 DSN）。
 - `405 Method Not Allowed` 由 Go 1.22 `http.ServeMux` 生成（纯文本），其余错误统一为 JSON `{"error":"..."}`。
 - 本机无 kubeconfig / kubectl / k3s 且 6443 未监听，Phase 3.1 / 3.2 使用 client-go `fake` clientset 做故障注入验证，未做真实 K3s 集群读取或真实故障注入。
+- 本机无 prometheus 且 9090 未监听，Phase 3.3 使用 `httptest.Server` 做真实 HTTP 层验证，未对真实 Prometheus 实例查询；未引入 Prometheus Go client，直接用标准库 `net/http` 调用其 HTTP API（符合 Day 12「不引入复杂查询框架」）。
 
 ## 下一步
 
-- Phase 3.3：Prometheus 接入（HTTP API、Query / QueryRange、超时、结果解析、PromQL 模板、异常处理）。
+- Phase 3.4：Jenkins 接入（配置地址与认证、Job/Build 查询、构建状态与日志、Webhook 接收与来源校验）。

@@ -249,3 +249,92 @@ server:
 		t.Errorf("Load() error = %v, want OPSFLOW_KUBERNETES_ENABLED error", err)
 	}
 }
+
+func TestPrometheusDefaultsAndOverrides(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Prometheus.Enabled || cfg.Prometheus.URL != "" || cfg.Prometheus.TimeoutSeconds != 10 || cfg.Prometheus.BearerToken != "" {
+		t.Errorf("unexpected prometheus defaults: %#v", cfg.Prometheus)
+	}
+
+	path = writeConfig(t, `
+server:
+  addr: ":8080"
+prometheus:
+  enabled: true
+  url: "http://127.0.0.1:9090"
+  username: "opsflow"
+  password: "secret"
+  timeout_seconds: 3
+`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Prometheus.Enabled || cfg.Prometheus.URL != "http://127.0.0.1:9090" || cfg.Prometheus.Username != "opsflow" || cfg.Prometheus.Password != "secret" || cfg.Prometheus.TimeoutSeconds != 3 {
+		t.Errorf("unexpected prometheus config: %#v", cfg.Prometheus)
+	}
+
+	t.Setenv("OPSFLOW_PROMETHEUS_ENABLED", "false")
+	t.Setenv("OPSFLOW_PROMETHEUS_URL", "http://prom:9090")
+	t.Setenv("OPSFLOW_PROMETHEUS_USERNAME", "")
+	t.Setenv("OPSFLOW_PROMETHEUS_BEARER_TOKEN", "my-token")
+	t.Setenv("OPSFLOW_PROMETHEUS_TIMEOUT_SECONDS", "20")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.Prometheus.Enabled || cfg.Prometheus.URL != "http://prom:9090" || cfg.Prometheus.BearerToken != "my-token" || cfg.Prometheus.TimeoutSeconds != 20 {
+		t.Errorf("unexpected prometheus overrides: %#v", cfg.Prometheus)
+	}
+}
+
+func TestPrometheusInvalidConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		envKey  string
+		envVal  string
+		wantErr string
+	}{
+		{
+			name:    "timeout zero",
+			yaml:    "server:\n  addr: \":8080\"\nprometheus:\n  timeout_seconds: 0\n",
+			wantErr: "prometheus.timeout_seconds",
+		},
+		{
+			name:    "enabled without url",
+			yaml:    "server:\n  addr: \":8080\"\nprometheus:\n  enabled: true\n",
+			wantErr: "prometheus.url",
+		},
+		{
+			name:    "both auth methods",
+			yaml:    "server:\n  addr: \":8080\"\nprometheus:\n  username: u\n  bearer_token: t\n",
+			wantErr: "mutually exclusive",
+		},
+		{
+			name:    "invalid env bool",
+			yaml:    "server:\n  addr: \":8080\"\n",
+			envKey:  "OPSFLOW_PROMETHEUS_ENABLED",
+			envVal:  "notabool",
+			wantErr: "OPSFLOW_PROMETHEUS_ENABLED",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, tc.envVal)
+			}
+			path := writeConfig(t, tc.yaml)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Load() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
