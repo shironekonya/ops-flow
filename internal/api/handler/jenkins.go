@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+
+	"opsflow/internal/release"
 )
 
 const (
@@ -19,21 +21,29 @@ const (
 	maxWebhookBodyBytes           = 1 << 20 // 1 MiB
 )
 
-// JenkinsWebhookHandler receives Jenkins webhook events and verifies their
-// origin with an HMAC-SHA256 shared secret. It only accepts events and never
-// triggers Jenkins jobs or persists data.
+// JenkinsWebhookHandler receives Jenkins webhook events, verifies their origin
+// with an HMAC-SHA256 shared secret, and optionally triggers an OpsFlow workflow
+// via a release.Trigger. It never triggers Jenkins jobs.
 type JenkinsWebhookHandler struct {
-	logger *slog.Logger
-	secret string
+	logger  *slog.Logger
+	secret  string
+	trigger *release.Trigger
 }
 
 // NewJenkinsWebhookHandler creates a webhook handler. An empty secret disables
-// the endpoint (all requests respond 503).
+// the endpoint (all requests respond 503). Without a trigger the endpoint only
+// acknowledges events.
 func NewJenkinsWebhookHandler(logger *slog.Logger, secret string) *JenkinsWebhookHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &JenkinsWebhookHandler{logger: logger, secret: strings.TrimSpace(secret)}
+}
+
+// WithTrigger attaches a release trigger to the handler and returns it.
+func (h *JenkinsWebhookHandler) WithTrigger(trigger *release.Trigger) *JenkinsWebhookHandler {
+	h.trigger = trigger
+	return h
 }
 
 // Handle receives POST /api/v1/webhooks/jenkins.
@@ -62,38 +72,49 @@ func (h *JenkinsWebhookHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var payload struct {
-		Name     string `json:"name"`
-		Job      string `json:"job"`
-		BuildURL string `json:"build_url"`
-		Build    struct {
-			Number int    `json:"number"`
-			Status string `json:"status"`
-			Result string `json:"result"`
-			Phase  string `json:"phase"`
-			URL    string `json:"url"`
-		} `json:"build"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid webhook payload"})
+	event, err := release.ParseEvent(body)
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid webhook payload: " + err.Error()})
 		return
 	}
-	job := firstNonEmpty(payload.Name, payload.Job)
-	if job == "" || payload.Build.Number <= 0 {
-		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "webhook payload requires job name and build.number"})
-		return
-	}
-	status := firstNonEmpty(payload.Build.Status, payload.Build.Result, payload.Build.Phase)
-	url := firstNonEmpty(payload.Build.URL, payload.BuildURL)
 
-	h.logger.Info("received jenkins webhook", "job", job, "build_number", payload.Build.Number, "status", status)
-	writeJSONResponse(w, http.StatusOK, map[string]any{
+	h.logger.Info("received jenkins webhook",
+		"job", event.JobName,
+		"build_number", event.BuildNumber,
+		"status", event.Status,
+		"application", event.Application,
+		"environment", event.Environment,
+	)
+	response := map[string]any{
 		"received":     true,
-		"job":          job,
-		"build_number": payload.Build.Number,
-		"status":       status,
-		"url":          url,
-	})
+		"job":          event.JobName,
+		"build_number": event.BuildNumber,
+		"status":       event.Status,
+		"url":          event.BuildURL,
+		"application":  event.Application,
+		"environment":  event.Environment,
+		"dedup_key":    event.DedupKey,
+	}
+	if h.trigger != nil {
+		result, err := h.trigger.Handle(r.Context(), event)
+		if err != nil {
+			h.logger.Error("trigger workflow from release event", "dedup_key", event.DedupKey, "error", err)
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to trigger workflow"})
+			return
+		}
+		response["triggered"] = result.Triggered
+		response["duplicate"] = result.Duplicate
+		if result.WorkflowID != "" {
+			response["workflow_id"] = result.WorkflowID
+		}
+		if result.RunID != "" {
+			response["run_id"] = result.RunID
+		}
+		if result.Reason != "" {
+			response["reason"] = result.Reason
+		}
+	}
+	writeJSONResponse(w, http.StatusOK, response)
 }
 
 // verifySignature checks the HMAC-SHA256 signature of the raw body using a
@@ -109,15 +130,6 @@ func (h *JenkinsWebhookHandler) verifySignature(header string, body []byte) bool
 	mac := hmac.New(sha256.New, []byte(h.secret))
 	_, _ = mac.Write(body)
 	return hmac.Equal(got, mac.Sum(nil))
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }
 
 func writeJSONResponse(w http.ResponseWriter, status int, payload any) {

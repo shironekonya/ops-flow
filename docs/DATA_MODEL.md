@@ -1,6 +1,6 @@
 # OpsFlow 数据模型
 
-本文件描述 Phase 1.2 定义的数据模型与 JSON 规则、Phase 1.3 落地的表结构，以及 Phase 2.3 / 2.4 / 2.5 追加的执行载荷、失败处理与工作流级最大执行时间字段。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
+本文件描述 Phase 1.2 定义的数据模型与 JSON 规则、Phase 1.3 落地的表结构，以及 Phase 2.3 / 2.4 / 2.5 追加的执行载荷、失败处理与工作流级最大执行时间字段，以及 Phase 4.1 追加的发布事件表。仓库使用 GORM 作为 ORM，Migration 文件位于 `migrations/`，可通过 `make migrate` 应用。
 
 ## 类型约定
 
@@ -113,3 +113,22 @@
 | finished_at | TIMESTAMPTZ | NULL |
 
 `status` 列在 Migration 中已增加 CHECK 约束，只允许上表中的六个枚举值。
+
+### release_events
+
+由 `000005_release_events.up.sql` 创建，记录 Jenkins 发布事件与工作流的关联，并用主键实现幂等去重。
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| dedup_key | TEXT | PRIMARY KEY（`jenkins:<job>:<build_number>`） |
+| job_name | TEXT | NOT NULL |
+| build_number | INTEGER | NOT NULL |
+| application | TEXT | NOT NULL, DEFAULT '' |
+| environment | TEXT | NOT NULL, DEFAULT '' |
+| status | TEXT | NOT NULL, DEFAULT '' |
+| build_url | TEXT | NOT NULL, DEFAULT '' |
+| workflow_id | TEXT | NOT NULL, DEFAULT '' |
+| run_id | TEXT | NOT NULL, DEFAULT '' |
+| created_at | TIMESTAMPTZ | NOT NULL |
+
+`Claim` 使用 `INSERT ... ON CONFLICT DO NOTHING` 原子占位；若同一构建重复到达，返回 `repository.ErrDuplicateEvent`。触发失败时 `Delete` 回滚占位以允许重试。

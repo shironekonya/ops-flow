@@ -3,9 +3,10 @@
 ## 当前进度
 
 - 当前阶段：阶段三 运维工具集成
-- 当前任务：Phase 3.5 集成测试（已完成）
+- 当前阶段：阶段四 发布验证工作流
+- 当前任务：Phase 4.1 发布事件接入（已完成）
 - 最后完成日期：2026-12-28
-- Git Commit：805a18a586c55cf3e9067b6af9782f4527afe97b
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -142,6 +143,15 @@
 - [x] 修复集成中发现的缺陷：`internal/tools/prometheus/common.go` 的 `stringMap` 支持 YAML 解码的 `model.JSONObject` 类型 `template_vars`（原静默失效），新增 `TestTemplateVarsAcceptsJSONObject` 回归测试；未改动工具接口签名
 - [x] 新增 `docs/INTEGRATION_TEST.md`（分层、场景映射、缺陷记录、运行方式）与 `examples/release-verify.yaml`
 
+### Phase 4.1 发布事件接入
+
+- [x] 新增 `internal/model/release.go`：`ReleaseEvent` 与 `ReleaseDedupKey(job, number)`（`jenkins:<job>:<number>`）、`Input()` 生成工作流输入
+- [x] 新增 `migrations/000005_release_events.{up,down}.sql` 与 `internal/repository/release_event.go`（`Claim` 用 `ON CONFLICT DO NOTHING` 原子占位、`GetByDedupKey`、`Update`、`Delete`）
+- [x] 新增 `internal/release`：纯函数 `ParseEvent`（提取 Job/Build/应用/环境/status/URL，支持顶层字段与 `build.parameters`、job 名推断）、`IsSuccessful`、`Trigger`（窄接口 `WorkflowStore`/`Runner`/`EventStore`，关联工作流、原子去重、提交 run、失败回滚占位、状态过滤）
+- [x] 扩展 `JenkinsWebhookHandler.WithTrigger`（保留 2 参数构造函数兼容既有测试），响应追加 `triggered`/`duplicate`/`run_id`/`workflow_id`/`application`/`environment`/`dedup_key`/`reason`
+- [x] 扩展 `config.ReleaseConfig`（enabled / workflow_id / job_workflows / trigger_on_status）与 `OPSFLOW_RELEASE_*`；`cmd/server` 在 `release.enabled: true` 时装配触发器并注入 Webhook
+- [x] 编写测试：`model`、`release`（提取与触发 7 个用例）、`api/handler`（三项必测：正常触发、来源校验失败、重复去重 + 非成功状态）、`config`（默认值/覆盖/非法）、`integration` 端到端（验签 Webhook → 触发 → Worker 执行 → 重复去重）
+
 ## 进行中
 
 - [ ] 无
@@ -155,6 +165,7 @@
 - [ ] 在真实 Prometheus 实例验证查询（本机无 prometheus、9090 未监听）
 - [ ] 在真实 Jenkins 实例验证 Job/Build 查询（本机无 Jenkins）
 - [ ] 在真实基础设施上运行 `OPSFLOW_INTEGRATION_*` 套件（本机无 K8s / Prometheus / Jenkins）
+- [ ] 在真实 PostgreSQL 上应用 `000005` Migration 并验证 `release_events` 去重
 
 ## 测试结果
 
@@ -176,6 +187,11 @@
   - `internal/config`：新增 `TestJenkinsDefaultsAndOverrides`、`TestJenkinsInvalidConfig`
   - `internal/integration`：新增 10 个集成测试（三工具串联、K8s 连接/超时/权限、Prometheus 指标与空结果、Jenkins Build/Log、超时与 deadline、认证失败、资源不存在、畸形/500 与重试、skip 策略）+ 3 个真实基础设施跳过用例
   - `internal/tools/prometheus`：新增 `TestTemplateVarsAcceptsJSONObject` 回归测试
+  - `internal/model`：新增 `TestReleaseDedupKeyAndInput`
+  - `internal/release`：新增 11 个测试（提取 5 个、触发去重 7 个）
+  - `internal/api/handler`：新增 4 个触发测试（正常触发、来源校验失败、重复去重、非成功状态不触发）
+  - `internal/config`：新增 `TestReleaseDefaultsAndOverrides`、`TestReleaseInvalidConfig`
+  - `internal/integration`：新增 `TestWebhookTriggersWorkflowEndToEnd`（验签 Webhook → 触发 → Worker 执行 → 重复去重）
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -194,7 +210,8 @@
 - 本机无 Jenkins，Phase 3.4 使用 `httptest.Server` 模拟 Jenkins REST API 做验证，未对真实 Jenkins 实例查询；Webhook 使用 HMAC-SHA256 签名校验来源，仅接收事件，不触发构建、不持久化。
 - 集成测试发现 `prometheus.stringMap` 未识别 YAML 解码的 `model.JSONObject` 类型 `template_vars`，导致工作流 YAML 中模板变量静默失效；已修复并加回归测试，未改工具接口签名。
 - 步骤间输入传递：`WorkflowExecutor` 将上一步输出作为下一步输入并与 `Config` 合并，因此连续两个 `prometheus.query` 会因前一步输出含 `query` 而与后一步 `template` 互斥；串联不同工具或显式覆盖 `query` 可规避，已在 `docs/INTEGRATION_TEST.md` 说明。
+- Phase 4.1 去重依赖 `release_events` 表；本机无真实 PostgreSQL，Repository 的 `ON CONFLICT DO NOTHING` 原子性未做真实数据库验证（测试用内存实现）。服务启动时的 `release` 配置校验已冒烟验证。
 
 ## 下一步
 
-- Phase 4.1：发布事件接入（定义发布事件模型、Jenkins Webhook 提取 Job/Build/应用/环境、关联并自动触发工作流、Webhook 去重）。
+- Phase 4.2：Kubernetes 发布检查（获取 Deployment、检查期望/可用副本数与 Pod Ready、重启次数、Rollout 状态、实现轮询与等待超时）。

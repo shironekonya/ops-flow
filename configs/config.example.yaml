@@ -57,3 +57,13 @@ jenkins:
   timeout_seconds: 10
   # Console log tail limit in bytes (clamped to 1 MiB).
   max_log_bytes: 65536
+
+release:
+  # Enable automatic workflow triggering from verified Jenkins webhooks.
+  enabled: false
+  # Default workflow ID to trigger; requires jenkins.webhook_secret.
+  workflow_id: ""
+  # Optional per-job overrides, e.g. { "deploy-app": "wf-123" }.
+  job_workflows: {}
+  # Build status that triggers a workflow (case-insensitive).
+  trigger_on_status: SUCCESS

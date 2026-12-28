@@ -434,3 +434,117 @@ func TestJenkinsInvalidConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseDefaultsAndOverrides(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  addr: ":8080"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Release.Enabled || cfg.Release.WorkflowID != "" || cfg.Release.TriggerOnStatus != "SUCCESS" || len(cfg.Release.JobWorkflows) != 0 {
+		t.Errorf("unexpected release defaults: %#v", cfg.Release)
+	}
+
+	path = writeConfig(t, `
+server:
+  addr: ":8080"
+jenkins:
+  webhook_secret: "hook-secret"
+release:
+  enabled: true
+  workflow_id: "wf-default"
+  job_workflows:
+    deploy-app: "wf-app"
+  trigger_on_status: success
+`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Release.Enabled || cfg.Release.WorkflowID != "wf-default" || cfg.Release.JobWorkflows["deploy-app"] != "wf-app" || cfg.Release.TriggerOnStatus != "success" {
+		t.Errorf("unexpected release config: %#v", cfg.Release)
+	}
+
+	t.Setenv("OPSFLOW_RELEASE_ENABLED", "false")
+	t.Setenv("OPSFLOW_RELEASE_WORKFLOW_ID", "wf-env")
+	t.Setenv("OPSFLOW_RELEASE_TRIGGER_ON_STATUS", "COMPLETED")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.Release.Enabled || cfg.Release.WorkflowID != "wf-env" || cfg.Release.TriggerOnStatus != "COMPLETED" {
+		t.Errorf("unexpected release overrides: %#v", cfg.Release)
+	}
+}
+
+func TestReleaseInvalidConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		envKey  string
+		envVal  string
+		wantErr string
+	}{
+		{
+			name: "enabled without webhook secret",
+			yaml: `
+server:
+  addr: ":8080"
+release:
+  enabled: true
+  workflow_id: wf-1
+`,
+			wantErr: "jenkins.webhook_secret",
+		},
+		{
+			name: "enabled without workflow mapping",
+			yaml: `
+server:
+  addr: ":8080"
+jenkins:
+  webhook_secret: s
+release:
+  enabled: true
+`,
+			wantErr: "release.workflow_id or release.job_workflows",
+		},
+		{
+			name: "empty job mapping value",
+			yaml: `
+server:
+  addr: ":8080"
+jenkins:
+  webhook_secret: s
+release:
+  enabled: true
+  job_workflows:
+    deploy-app: ""
+`,
+			wantErr: "non-empty job names and workflow IDs",
+		},
+		{
+			name: "invalid env bool",
+			yaml: `
+server:
+  addr: ":8080"
+`,
+			envKey:  "OPSFLOW_RELEASE_ENABLED",
+			envVal:  "notabool",
+			wantErr: "OPSFLOW_RELEASE_ENABLED",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, tc.envVal)
+			}
+			path := writeConfig(t, tc.yaml)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Load() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

@@ -27,6 +27,7 @@ type Config struct {
 	Kubernetes KubernetesConfig `yaml:"kubernetes"`
 	Prometheus PrometheusConfig `yaml:"prometheus"`
 	Jenkins    JenkinsConfig    `yaml:"jenkins"`
+	Release    ReleaseConfig    `yaml:"release"`
 }
 
 // ServerConfig contains HTTP server settings.
@@ -85,6 +86,14 @@ type JenkinsConfig struct {
 	MaxLogBytes    int    `yaml:"max_log_bytes"`
 }
 
+// ReleaseConfig controls automatic workflow triggering from Jenkins webhooks.
+type ReleaseConfig struct {
+	Enabled         bool              `yaml:"enabled"`
+	WorkflowID      string            `yaml:"workflow_id"`
+	JobWorkflows    map[string]string `yaml:"job_workflows"`
+	TriggerOnStatus string            `yaml:"trigger_on_status"`
+}
+
 // Default returns the built-in baseline configuration.
 func Default() Config {
 	return Config{
@@ -127,6 +136,12 @@ func Default() Config {
 			WebhookSecret:  "",
 			TimeoutSeconds: 10,
 			MaxLogBytes:    65536,
+		},
+		Release: ReleaseConfig{
+			Enabled:         false,
+			WorkflowID:      "",
+			JobWorkflows:    nil,
+			TriggerOnStatus: "SUCCESS",
 		},
 	}
 }
@@ -244,6 +259,13 @@ func applyEnv(cfg *Config) error {
 		{"OPSFLOW_JENKINS_MAX_LOG_BYTES", func(v string) error {
 			return setPositiveIntField(&cfg.Jenkins.MaxLogBytes, "jenkins.max_log_bytes", v)
 		}},
+		{"OPSFLOW_RELEASE_ENABLED", func(v string) error { return setBoolField(&cfg.Release.Enabled, "release.enabled", v) }},
+		{"OPSFLOW_RELEASE_WORKFLOW_ID", func(v string) error {
+			return setStringAllowEmpty(&cfg.Release.WorkflowID, "release.workflow_id", v)
+		}},
+		{"OPSFLOW_RELEASE_TRIGGER_ON_STATUS", func(v string) error {
+			return setStringField(&cfg.Release.TriggerOnStatus, "release.trigger_on_status", v)
+		}},
 	}
 
 	for _, override := range overrides {
@@ -348,6 +370,24 @@ func (c *Config) Validate() error {
 	}
 	if (strings.TrimSpace(c.Jenkins.Username) == "") != (c.Jenkins.APIToken == "") {
 		return errors.New("jenkins.username and jenkins.api_token must both be set or both be empty")
+	}
+	c.Release.WorkflowID = strings.TrimSpace(c.Release.WorkflowID)
+	c.Release.TriggerOnStatus = strings.TrimSpace(c.Release.TriggerOnStatus)
+	if c.Release.TriggerOnStatus == "" {
+		c.Release.TriggerOnStatus = "SUCCESS"
+	}
+	if c.Release.Enabled {
+		if c.Jenkins.WebhookSecret == "" {
+			return errors.New("jenkins.webhook_secret is required when release.enabled is true")
+		}
+		if c.Release.WorkflowID == "" && len(c.Release.JobWorkflows) == 0 {
+			return errors.New("release.workflow_id or release.job_workflows is required when release.enabled is true")
+		}
+		for job, id := range c.Release.JobWorkflows {
+			if strings.TrimSpace(job) == "" || strings.TrimSpace(id) == "" {
+				return errors.New("release.job_workflows must have non-empty job names and workflow IDs")
+			}
+		}
 	}
 
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))

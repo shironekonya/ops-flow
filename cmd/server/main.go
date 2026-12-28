@@ -23,6 +23,7 @@ import (
 	"opsflow/internal/jenkinsclient"
 	"opsflow/internal/k8sclient"
 	"opsflow/internal/promclient"
+	"opsflow/internal/release"
 	"opsflow/internal/repository"
 	"opsflow/internal/tools"
 	jenkinstools "opsflow/internal/tools/jenkins"
@@ -74,7 +75,7 @@ func run() (runErr error) {
 		}
 	}()
 
-	workflows, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Prometheus, cfg.Jenkins, cfg.Server.ShutdownTimeoutSeconds)
+	workflows, trigger, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Prometheus, cfg.Jenkins, cfg.Release, cfg.Server.ShutdownTimeoutSeconds)
 	if err != nil {
 		return err
 	}
@@ -84,9 +85,10 @@ func run() (runErr error) {
 		}
 	}()
 
+	webhook := handler.NewJenkinsWebhookHandler(logger, cfg.Jenkins.WebhookSecret).WithTrigger(trigger)
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           router.New(logger, workflows, handler.NewJenkinsWebhookHandler(logger, cfg.Jenkins.WebhookSecret)),
+		Handler:           router.New(logger, workflows, webhook),
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
 		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
 		IdleTimeout:       time.Duration(cfg.Server.IdleTimeoutSeconds) * time.Second,
@@ -132,23 +134,23 @@ func run() (runErr error) {
 // buildWorkflowHandler assembles the workflow API dependencies when a database
 // is configured. Without a DB it returns a nil handler so the API endpoints
 // respond 503 while health probes remain available.
-func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, promCfg config.PrometheusConfig, jenkinsCfg config.JenkinsConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, func() error, error) {
+func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, promCfg config.PrometheusConfig, jenkinsCfg config.JenkinsConfig, releaseCfg config.ReleaseConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, *release.Trigger, func() error, error) {
 	noop := func() error { return nil }
 	if db == nil {
-		return nil, noop, nil
+		return nil, nil, noop, nil
 	}
 
 	wfRepo, err := repository.NewWorkflowRepository(db)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 	runRepo, err := repository.NewWorkflowRunRepository(db)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 	stepRepo, err := repository.NewStepRunRepository(db)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 
 	registry := tools.NewToolRegistry(0)
@@ -159,10 +161,10 @@ func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.Kubern
 			Timeout:        time.Duration(k8sCfg.TimeoutSeconds) * time.Second,
 		})
 		if err != nil {
-			return nil, noop, fmt.Errorf("initialize kubernetes client: %w", err)
+			return nil, nil, noop, fmt.Errorf("initialize kubernetes client: %w", err)
 		}
 		if err := k8stools.RegisterAll(registry, client); err != nil {
-			return nil, noop, fmt.Errorf("register kubernetes tools: %w", err)
+			return nil, nil, noop, fmt.Errorf("register kubernetes tools: %w", err)
 		}
 		logger.Info("kubernetes tools registered", "tools", registry.Names())
 	}
@@ -175,10 +177,10 @@ func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.Kubern
 			Timeout:     time.Duration(promCfg.TimeoutSeconds) * time.Second,
 		})
 		if err != nil {
-			return nil, noop, fmt.Errorf("initialize prometheus client: %w", err)
+			return nil, nil, noop, fmt.Errorf("initialize prometheus client: %w", err)
 		}
 		if err := promtools.RegisterAll(registry, client); err != nil {
-			return nil, noop, fmt.Errorf("register prometheus tools: %w", err)
+			return nil, nil, noop, fmt.Errorf("register prometheus tools: %w", err)
 		}
 		logger.Info("prometheus tools registered", "tools", registry.Names())
 	}
@@ -192,36 +194,54 @@ func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.Kubern
 			MaxLogBytes:   jenkinsCfg.MaxLogBytes,
 		})
 		if err != nil {
-			return nil, noop, fmt.Errorf("initialize jenkins client: %w", err)
+			return nil, nil, noop, fmt.Errorf("initialize jenkins client: %w", err)
 		}
 		if err := jenkinstools.RegisterAll(registry, client); err != nil {
-			return nil, noop, fmt.Errorf("register jenkins tools: %w", err)
+			return nil, nil, noop, fmt.Errorf("register jenkins tools: %w", err)
 		}
 		logger.Info("jenkins tools registered", "tools", registry.Names())
 	}
 	stepExec, err := executor.NewStepExecutor(registry)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 	wfExec, err := executor.NewWorkflowExecutor(stepExec, runRepo, stepRepo)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 	w, err := worker.New(worker.Config{Logger: logger}, runRepo, wfExec)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 	if err := w.Start(context.Background()); err != nil {
-		return nil, noop, fmt.Errorf("start worker: %w", err)
+		return nil, nil, noop, fmt.Errorf("start worker: %w", err)
 	}
 	logger.Info("worker started for workflow API")
+
+	var trigger *release.Trigger
+	if releaseCfg.Enabled {
+		eventRepo, err := repository.NewReleaseEventRepository(db)
+		if err != nil {
+			return nil, nil, noop, err
+		}
+		trigger, err = release.NewTrigger(release.Config{
+			WorkflowID:      releaseCfg.WorkflowID,
+			JobWorkflows:    releaseCfg.JobWorkflows,
+			TriggerOnStatus: releaseCfg.TriggerOnStatus,
+			Logger:          logger,
+		}, wfRepo, w, eventRepo)
+		if err != nil {
+			return nil, nil, noop, err
+		}
+		logger.Info("release trigger enabled", "workflow_id", releaseCfg.WorkflowID, "job_workflows", len(releaseCfg.JobWorkflows))
+	}
 
 	stop := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownTimeoutSeconds)*time.Second)
 		defer cancel()
 		return w.Stop(ctx)
 	}
-	return handler.NewWorkflowHandler(logger, wfRepo, runRepo, stepRepo, w), stop, nil
+	return handler.NewWorkflowHandler(logger, wfRepo, runRepo, stepRepo, w), trigger, stop, nil
 }
 
 func newLogger(cfg config.LogConfig) (*slog.Logger, error) {

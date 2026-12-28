@@ -37,3 +37,9 @@ jenkins:
   webhook_secret: ""
   timeout_seconds: 10
   max_log_bytes: 65536
+
+release:
+  enabled: false
+  workflow_id: ""
+  job_workflows: {}
+  trigger_on_status: SUCCESS
