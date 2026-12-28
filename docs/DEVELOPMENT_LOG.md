@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段三 运维工具集成
-- 当前任务：Phase 3.4 Jenkins 接入（已完成）
+- 当前任务：Phase 3.5 集成测试（已完成）
 - 最后完成日期：2026-12-28
-- Git Commit：1f97f79d873d0e635dc1d7af6958d046819d7d2f
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -134,6 +134,14 @@
 - [x] 扩展 `config.JenkinsConfig`（enabled / url / username / api_token / webhook_secret / timeout_seconds / max_log_bytes）与 `OPSFLOW_JENKINS_*` 覆盖；`cmd/server` 在 `jenkins.enabled: true` 时初始化客户端并注册工具，Webhook handler 始终挂载（未配置 secret 时 503）
 - [x] 编写 `httptest.Server` 测试（客户端、3 个工具、Build Number 关联、日志截断、凭据错误与分类、Webhook 签名校验与载荷校验、配置校验）
 
+### Phase 3.5 集成测试
+
+- [x] 新增 `internal/integration`（仅 `*_test.go`）：`testbed` 统一夹具，fake clientset + `httptest.Server` 模拟三基础设施，三个 `RegisterAll` 注册到同一 `ToolRegistry`，走 `workflow.Parse → ValidateTools → ToModel → WorkflowExecutor.Execute` 完整链路
+- [x] 编写 10 个集成测试：`TestWorkflowChainsAllThreeTools`（一份 YAML 串联 K8s/Prometheus/Jenkins）、K8s 连接与 reactor 超时/权限、Prometheus 三重点指标与空结果、Jenkins Build/Log、超时与 `max_execution_time`、认证失败、资源不存在、畸形/500 响应与重试、`on_failure=skip` 跨工具
+- [x] 新增可选真实基础设施套件 `live_test.go`（`OPSFLOW_INTEGRATION_*` 环境变量启用，未设置自动跳过，凭据仅从环境变量读取）
+- [x] 修复集成中发现的缺陷：`internal/tools/prometheus/common.go` 的 `stringMap` 支持 YAML 解码的 `model.JSONObject` 类型 `template_vars`（原静默失效），新增 `TestTemplateVarsAcceptsJSONObject` 回归测试；未改动工具接口签名
+- [x] 新增 `docs/INTEGRATION_TEST.md`（分层、场景映射、缺陷记录、运行方式）与 `examples/release-verify.yaml`
+
 ## 进行中
 
 - [ ] 无
@@ -146,7 +154,7 @@
 - [ ] 在真实 K3s 集群验证 Kubernetes 工具（本机无 kubeconfig / kubectl / k3s）
 - [ ] 在真实 Prometheus 实例验证查询（本机无 prometheus、9090 未监听）
 - [ ] 在真实 Jenkins 实例验证 Job/Build 查询（本机无 Jenkins）
-- [ ] 三工具工作流集成测试（Phase 3.5 / Day 14）
+- [ ] 在真实基础设施上运行 `OPSFLOW_INTEGRATION_*` 套件（本机无 K8s / Prometheus / Jenkins）
 
 ## 测试结果
 
@@ -166,6 +174,8 @@
   - `internal/tools/jenkins`：6 个测试（注册、Job/Build/Log 工具、Build Number 自动关联、日志截断、输入校验、凭据错误与分类、畸形 JSON）
   - `internal/api/handler`：新增 5 个 Webhook 测试（合法签名、6 类非法签名、未配置 503、方法/载荷校验、超限 413）
   - `internal/config`：新增 `TestJenkinsDefaultsAndOverrides`、`TestJenkinsInvalidConfig`
+  - `internal/integration`：新增 10 个集成测试（三工具串联、K8s 连接/超时/权限、Prometheus 指标与空结果、Jenkins Build/Log、超时与 deadline、认证失败、资源不存在、畸形/500 与重试、skip 策略）+ 3 个真实基础设施跳过用例
+  - `internal/tools/prometheus`：新增 `TestTemplateVarsAcceptsJSONObject` 回归测试
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -182,7 +192,9 @@
 - 本机无 kubeconfig / kubectl / k3s 且 6443 未监听，Phase 3.1 / 3.2 使用 client-go `fake` clientset 做故障注入验证，未做真实 K3s 集群读取或真实故障注入。
 - 本机无 prometheus 且 9090 未监听，Phase 3.3 使用 `httptest.Server` 做真实 HTTP 层验证，未对真实 Prometheus 实例查询；未引入 Prometheus Go client，直接用标准库 `net/http` 调用其 HTTP API（符合 Day 12「不引入复杂查询框架」）。
 - 本机无 Jenkins，Phase 3.4 使用 `httptest.Server` 模拟 Jenkins REST API 做验证，未对真实 Jenkins 实例查询；Webhook 使用 HMAC-SHA256 签名校验来源，仅接收事件，不触发构建、不持久化。
+- 集成测试发现 `prometheus.stringMap` 未识别 YAML 解码的 `model.JSONObject` 类型 `template_vars`，导致工作流 YAML 中模板变量静默失效；已修复并加回归测试，未改工具接口签名。
+- 步骤间输入传递：`WorkflowExecutor` 将上一步输出作为下一步输入并与 `Config` 合并，因此连续两个 `prometheus.query` 会因前一步输出含 `query` 而与后一步 `template` 互斥；串联不同工具或显式覆盖 `query` 可规避，已在 `docs/INTEGRATION_TEST.md` 说明。
 
 ## 下一步
 
-- Phase 3.5：集成测试（K8s / Prometheus / Jenkins 三工具工作流统一调度、超时、凭据错误、无结果、资源不存在）。
+- Phase 4.1：发布事件接入（定义发布事件模型、Jenkins Webhook 提取 Job/Build/应用/环境、关联并自动触发工作流、Webhook 去重）。

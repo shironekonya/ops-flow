@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入**、**Phase 3.2：故障识别**、**Phase 3.3：Prometheus 接入** 与 **Phase 3.4：Jenkins 接入**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API），以及阶段三的 **Phase 3.1：Kubernetes 接入**、**Phase 3.2：故障识别**、**Phase 3.3：Prometheus 接入**、**Phase 3.4：Jenkins 接入** 与 **Phase 3.5：集成测试**。
 
 ## 当前能力
 
@@ -25,6 +25,7 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`，含 PromQL 模板、查询超时与结果归一化
 - Jenkins 只读查询工具（基于 REST API）：`jenkins.job_status`、`jenkins.build_status`、`jenkins.build_log`，含 Build Number 自动关联与日志长度截断
 - Jenkins Webhook 接收端点：`POST /api/v1/webhooks/jenkins`，基于 HMAC-SHA256 签名校验来源
+- 集成测试：一份 YAML 工作流串联三类工具，验证统一调度与异常透传；含可选真实基础设施测试套件
 - SIGINT / SIGTERM 优雅关闭
 
 当前仓库不包含审批与回滚；Kubernetes / Prometheus / Jenkins 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）、`prometheus.enabled: true`（配置 `prometheus.url`）与 `jenkins.enabled: true`（配置 `jenkins.url`）；Webhook 端点需配置 `jenkins.webhook_secret` 才可用。
@@ -280,6 +281,13 @@ Phase 3.4 基于 Jenkins REST API 实现了 3 个只读工具（位于 `internal
 - 校验通过后返回 `200` 与标准化事件摘要（`received`、`job`、`build_number`、`status`、`url`）；请求体上限 1 MiB。
 - 仅接收事件，不触发构建、不持久化、不把 secret 写入日志。
 
+## 集成测试（Phase 3.5）
+
+`internal/integration` 通过一份 YAML 工作流串联 Kubernetes / Prometheus / Jenkins 三个真实工具适配器，验证统一调度与异常透传；测试夹具、场景映射与真实基础设施套件的运行方式见 [docs/INTEGRATION_TEST.md](docs/INTEGRATION_TEST.md)，串联示例见 [examples/release-verify.yaml](examples/release-verify.yaml)。
+
+- 默认集成测试基于 fake clientset 与 `httptest.Server`，无需外部服务：`go test -count=1 ./internal/integration/...`。
+- 可选真实基础设施套件通过 `OPSFLOW_INTEGRATION_*` 环境变量启用，未设置时自动跳过。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -357,6 +365,7 @@ opsflow/
 │   ├── config/
 │   ├── database/
 │   ├── executor/
+│   ├── integration/       # 集成测试（仅 *_test.go）
 │   ├── jenkinsclient/
 │   ├── k8sclient/
 │   ├── model/
@@ -384,8 +393,8 @@ opsflow/
 - Repository 集成测试需要 `OPSFLOW_TEST_DATABASE_DSN`；未设置时会跳过。
 - 优雅关闭逻辑已实现，但 Windows Git Bash 下未能验证信号触发。
 - 尚未实现 HTTP 鉴权、工作流更新/删除接口、分页与持久化 ID 序列生成器；405 响应由标准库路由生成（纯文本），非 JSON。
-- Jenkins Webhook 仅接收与校验来源，不持久化事件、不触发工作流自动联动（Day 14 计划）。
+- Jenkins Webhook 仅接收与校验来源，不持久化事件、不触发工作流自动联动（Phase 4.1 计划）。
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
 - Kubernetes / Prometheus / Jenkins 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用、`prometheus.enabled: true` 但 URL 无效，或 `jenkins.enabled: true` 但 URL 无效时服务启动报错退出。
 - 未注册工具的 run 会失败（业务错误，不重试）。
-- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 与 Jenkins 工具仅通过 `httptest.Server` 验证，尚未在真实实例查询。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。
+- Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 与 Jenkins 工具及集成测试仅通过 `httptest.Server` 验证，尚未在真实实例查询；可选真实基础设施测试套件需 `OPSFLOW_INTEGRATION_*` 环境变量启用。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

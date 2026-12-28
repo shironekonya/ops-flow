@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"opsflow/internal/model"
 	"opsflow/internal/promclient"
 	"opsflow/internal/tools"
 	promtools "opsflow/internal/tools/prometheus"
@@ -319,6 +320,32 @@ func TestToolTimeoutOverride(t *testing.T) {
 	}
 	if !errors.Is(err, tools.ErrTimeout) {
 		t.Errorf("error = %v, want ErrTimeout", err)
+	}
+}
+
+func TestTemplateVarsAcceptsJSONObject(t *testing.T) {
+	// YAML-decoded workflow configs carry nested template_vars as model.JSONObject.
+	var gotQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query().Get("query")
+		writeJSON(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer server.Close()
+	client, _ := promclient.New(promclient.Config{URL: server.URL})
+	registry := tools.NewToolRegistry(0)
+	if err := promtools.RegisterAll(registry, client); err != nil {
+		t.Fatalf("RegisterAll: %v", err)
+	}
+	_, err := registry.Execute(context.Background(), promtools.Query, map[string]any{
+		"template":      "http_error_rate",
+		"template_vars": model.JSONObject{"namespace": "ops"},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	want := `sum(rate(http_requests_total{status=~"5..",namespace="ops"}[5m])) / clamp_min(sum(rate(http_requests_total{namespace="ops"}[5m])), 1e-9)`
+	if gotQuery != want {
+		t.Errorf("query = %q, want %q", gotQuery, want)
 	}
 }
 

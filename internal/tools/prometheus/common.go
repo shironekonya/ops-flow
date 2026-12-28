@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"opsflow/internal/model"
 	"opsflow/internal/promclient"
 	"opsflow/internal/tools"
 )
@@ -170,22 +171,26 @@ func stringMap(input map[string]any, key string) (map[string]string, error) {
 	if !ok || raw == nil {
 		return nil, nil
 	}
+	var entries map[string]any
 	switch value := raw.(type) {
 	case map[string]string:
 		return value, nil
+	case model.JSONObject:
+		entries = value
 	case map[string]any:
-		out := make(map[string]string, len(value))
-		for k, v := range value {
-			s, ok := v.(string)
-			if !ok {
-				return nil, fmt.Errorf("%s.%s must be a string", key, k)
-			}
-			out[k] = s
-		}
-		return out, nil
+		entries = value
 	default:
 		return nil, fmt.Errorf("%s must be an object", key)
 	}
+	out := make(map[string]string, len(entries))
+	for k, v := range entries {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s.%s must be a string", key, k)
+		}
+		out[k] = s
+	}
+	return out, nil
 }
 
 // parseTimestamp accepts RFC3339 strings or numeric Unix seconds. A nil or
