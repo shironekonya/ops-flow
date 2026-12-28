@@ -292,6 +292,21 @@ func healthyK8sObjects() []runtime.Object {
 				},
 			},
 		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "deploy-app-2", Namespace: "default", Labels: labels,
+				OwnerReferences: []metav1.OwnerReference{{UID: "dep-uid-1", Name: "deploy-app"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "app", Ready: true, RestartCount: 0, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				},
+			},
+		},
 		&appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "deploy-app-rs", Namespace: "default", Labels: labels,

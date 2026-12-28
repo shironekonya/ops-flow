@@ -2,11 +2,10 @@
 
 ## 当前进度
 
-- 当前阶段：阶段三 运维工具集成
 - 当前阶段：阶段四 发布验证工作流
-- 当前任务：Phase 4.1 发布事件接入（已完成）
+- 当前任务：Phase 4.2 Kubernetes 发布检查（已完成）
 - 最后完成日期：2026-12-28
-- Git Commit：d1ded98af9abff6f3907b6575bb7da1dc3ef1f11
+- Git Commit：待提交后填写
 
 ## 已完成
 
@@ -152,6 +151,14 @@
 - [x] 扩展 `config.ReleaseConfig`（enabled / workflow_id / job_workflows / trigger_on_status）与 `OPSFLOW_RELEASE_*`；`cmd/server` 在 `release.enabled: true` 时装配触发器并注入 Webhook
 - [x] 编写测试：`model`、`release`（提取与触发 7 个用例）、`api/handler`（三项必测：正常触发、来源校验失败、重复去重 + 非成功状态）、`config`（默认值/覆盖/非法）、`integration` 端到端（验签 Webhook → 触发 → Worker 执行 → 重复去重）
 
+### Phase 4.2 Kubernetes 发布检查
+
+- [x] 新增 `kubernetes.release_check` 工具（`internal/tools/kubernetes/release_check.go`）：每轮获取 Deployment 并列出匹配 selector 的非终止 Pod，检查 `generation_observed`、`desired_replicas`、`updated_replicas`、`available_replicas`、`pods_ready`、`restart_count`、`rollout_complete` 共 7 项
+- [x] 可配置参数：`timeout_seconds`（默认 60）、`interval_seconds`（默认 2，最小 0.001）、`max_restarts`（默认 5）；`namespace` 沿用默认与覆盖规则
+- [x] 轮询与等待超时：循环检查直至全部通过或达到等待超时；超时返回结构化失败（`healthy:false`、`status:"timeout"`、`timed_out:true`、`failed_checks`），不抛工具错误；API 错误仍按既有分类返回
+- [x] 扩展 `kubernetes.Tool`：新增可选 `validate` 与 `prepare` 上下文钩子；`release_check` 用 `timeout_seconds + 15s` 余量派生执行上下文，避免被客户端默认 10s 超时截断，step `timeout` 更短时以 step 为准
+- [x] 编写测试：单元测试 7 个（正常 Ready、副本不足超时、轮询后 Ready、重启阈值、Rollout stalled、期望副本为 0 与终止中 Pod、输入校验与错误分类），集成测试 2 个（经 `WorkflowExecutor` 调度 ready 与 timeout 场景）；`tools_test` 工具名列表同步加入 `kubernetes.release_check`
+
 ## 进行中
 
 - [ ] 无
@@ -192,6 +199,8 @@
   - `internal/api/handler`：新增 4 个触发测试（正常触发、来源校验失败、重复去重、非成功状态不触发）
   - `internal/config`：新增 `TestReleaseDefaultsAndOverrides`、`TestReleaseInvalidConfig`
   - `internal/integration`：新增 `TestWebhookTriggersWorkflowEndToEnd`（验签 Webhook → 触发 → Worker 执行 → 重复去重）
+  - `internal/tools/kubernetes`：新增 7 个发布检查测试（正常 Ready、副本不足超时、轮询后 Ready、重启阈值、Rollout stalled、期望副本为 0 与终止中 Pod、输入校验与错误分类）
+  - `internal/integration`：新增 `TestReleaseCheckThroughWorkflow`、`TestReleaseCheckTimesOutThroughWorkflow`
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
 - 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
@@ -211,7 +220,9 @@
 - 集成测试发现 `prometheus.stringMap` 未识别 YAML 解码的 `model.JSONObject` 类型 `template_vars`，导致工作流 YAML 中模板变量静默失效；已修复并加回归测试，未改工具接口签名。
 - 步骤间输入传递：`WorkflowExecutor` 将上一步输出作为下一步输入并与 `Config` 合并，因此连续两个 `prometheus.query` 会因前一步输出含 `query` 而与后一步 `template` 互斥；串联不同工具或显式覆盖 `query` 可规避，已在 `docs/INTEGRATION_TEST.md` 说明。
 - Phase 4.1 去重依赖 `release_events` 表；本机无真实 PostgreSQL，Repository 的 `ON CONFLICT DO NOTHING` 原子性未做真实数据库验证（测试用内存实现）。服务启动时的 `release` 配置校验已冒烟验证。
+- Phase 4.2 发布检查为请求内无状态轮询，使用 fake clientset 与短间隔（10～20ms）验证；本机无真实 K3s 集群，未做真实滚动发布期间的轮询验证。
+- `kubernetes.release_check` 的等待超时返回结构化失败（`healthy:false`）而非工具错误，避免 executor 重试把等待时间翻倍，也便于 Phase 4.4 汇总诊断；仅当工作流 step `timeout` 更短时才以超时错误结束。
 
 ## 下一步
 
-- Phase 4.2：Kubernetes 发布检查（获取 Deployment、检查期望/可用副本数与 Pod Ready、重启次数、Rollout 状态、实现轮询与等待超时）。
+- Phase 4.3：Prometheus 指标验证（应用可用性、HTTP 错误率、CPU、内存，阈值配置，发布前后基线对比，多次采样，无指标数据处理）。

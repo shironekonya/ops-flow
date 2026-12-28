@@ -1,6 +1,6 @@
 # OpsFlow
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API）、阶段三的 **Phase 3.1～3.5**（Kubernetes / Prometheus / Jenkins 接入、故障识别、集成测试），以及阶段四的 **Phase 4.1：发布事件接入**。
+OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台。当前仓库已实现阶段一的 **Phase 1.1～1.4**、阶段二的 **Phase 2.1～2.5**（工作流 YAML 定义、顺序执行引擎、异步 Worker、失败处理、工作流 HTTP API）、阶段三的 **Phase 3.1～3.5**（Kubernetes / Prometheus / Jenkins 接入、故障识别、集成测试），以及阶段四的 **Phase 4.1：发布事件接入**、**Phase 4.2：Kubernetes 发布检查**。
 
 ## 当前能力
 
@@ -20,13 +20,14 @@ OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平�
 - `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复、单任务取消与优雅停机
 - 失败处理：可配置重试与重试间隔、工作流最大执行时间、失败终止 / 失败跳过、业务与系统错误区分、取消执行
 - 工作流 HTTP API：7 个端点覆盖创建、查询、提交执行、步骤查询与取消
-- Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`
+- Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`、`kubernetes.release_check`（轮询等待发布就绪）
 - Kubernetes 故障识别：7 类异常信号（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本数不足、Deployment 发布失败）与聚合诊断
 - Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`，含 PromQL 模板、查询超时与结果归一化
 - Jenkins 只读查询工具（基于 REST API）：`jenkins.job_status`、`jenkins.build_status`、`jenkins.build_log`，含 Build Number 自动关联与日志长度截断
 - Jenkins Webhook 接收端点：`POST /api/v1/webhooks/jenkins`，基于 HMAC-SHA256 签名校验来源
 - 集成测试：一份 YAML 工作流串联三类工具，验证统一调度与异常透传；含可选真实基础设施测试套件
 - 发布事件接入：从已验签的 Jenkins Webhook 提取 Job/Build/应用/环境，关联工作流并自动触发，基于 `release_events` 去重键实现幂等
+- 发布检查：`kubernetes.release_check` 轮询 Deployment 直到副本数、Pod Ready、容器重启次数与 Rollout 状态全部满足，支持可配置的轮询间隔与等待超时
 - SIGINT / SIGTERM 优雅关闭
 
 当前仓库不包含审批与回滚；Kubernetes / Prometheus / Jenkins 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）、`prometheus.enabled: true`（配置 `prometheus.url`）与 `jenkins.enabled: true`（配置 `jenkins.url`）；Webhook 端点需配置 `jenkins.webhook_secret` 才可用，自动触发工作流需 `release.enabled: true`。
@@ -209,7 +210,7 @@ Phase 2.5 在 `internal/api/handler` 与 `internal/api/router` 实现了 7 个�
 
 ## Kubernetes 工具
 
-Phase 3.1～3.2 基于 client-go 实现了 5 个只读工具（位于 `internal/k8sclient` 与 `internal/tools/kubernetes`），统一返回 snake_case 的 `map[string]any`：
+Phase 3.1～3.2 基于 client-go 实现了 5 个只读查询工具，Phase 4.2 追加发布检查工具（位于 `internal/k8sclient` 与 `internal/tools/kubernetes`），统一返回 snake_case 的 `map[string]any`：
 
 | 工具 | 输入 | 输出要点 |
 | --- | --- | --- |
@@ -218,6 +219,7 @@ Phase 3.1～3.2 基于 client-go 实现了 5 个只读工具（位于 `internal/
 | `kubernetes.pod_events` | `pod` 或 `deployment`、`namespace`、`limit` | Events 的 Type/Reason/Message/Count/时间戳，按时间倒序 |
 | `kubernetes.rollout_status` | `deployment`（必填）、`namespace` | Generation、副本进度、Progressing/Complete、`rollout_status`、`faults` |
 | `kubernetes.diagnose` | `deployment`（必填）、`namespace`、`limit` | 聚合 Deployment/Pods/Events，`healthy`、`fault_count`、`faults`、事件摘要 |
+| `kubernetes.release_check` | `deployment`（必填）、`namespace`、`timeout_seconds`、`interval_seconds`、`max_restarts` | 轮询等待发布就绪：`healthy`、`status`（`ready`/`timeout`）、`timed_out`、`attempts`、`elapsed_ms`、`checks`、`failed_checks`、副本/Rollout/Pod 摘要 |
 
 - `namespace` 省略时使用配置默认值（默认取 kubeconfig 上下文命名空间，否则 `default`），也可按调用覆盖。
 - 错误映射：权限不足与资源不存在归为业务错误（`CategoryExecution`，不重试）；API 超时归为系统错误（`CategoryTimeout`，可重试）；其余为 `CategoryInternal`。
@@ -239,6 +241,26 @@ Phase 3.1～3.2 基于 client-go 实现了 5 个只读工具（位于 `internal/
 | `DEPLOYMENT_ROLLOUT_FAILED` | `Progressing=False` 或 `ReplicaFailure=True` | `error` |
 
 `faults` 以追加方式进入 `pod_status`、`deployment_status`、`rollout_status`；`kubernetes.diagnose` 一次查询并汇总 Deployment 与全部 Pod 的故障，`healthy` 为 `fault_count == 0`。
+
+### 发布检查（Phase 4.2）
+
+`kubernetes.release_check` 在发布后轮询等待目标 Deployment 达到就绪状态，每轮检查 7 项（`checks` 中每项含 `id`、`passed`、`message`）：
+
+| Check ID | 通过条件 |
+| --- | --- |
+| `generation_observed` | `status.observedGeneration >= metadata.generation` |
+| `desired_replicas` | `status.replicas == spec.replicas` |
+| `updated_replicas` | `status.updatedReplicas >= spec.replicas` |
+| `available_replicas` | `status.availableReplicas >= spec.replicas` |
+| `pods_ready` | 匹配 Deployment selector 的非终止 Pod 全部 Ready，且 Ready 数量不少于期望副本数 |
+| `restart_count` | 单个 Pod 容器重启总数不超过 `max_restarts` |
+| `rollout_complete` | `rollout_status == complete`（期望副本为 0 时要求 generation 已观察且无残留副本） |
+
+- 可配置参数：`timeout_seconds`（默认 `60`）、`interval_seconds`（默认 `2`，最小 `0.001`）、`max_restarts`（默认 `5`）；也可由工作流步骤 `config` 传入。
+- 全部通过立即返回 `healthy: true`、`status: "ready"`；等待超时返回 `healthy: false`、`status: "timeout"`、`timed_out: true` 与 `failed_checks`（结构化检查失败，不抛工具错误，便于 Phase 4.4 汇总报告，也避免 executor 重试导致等待时间翻倍）。
+- 工具执行上下文按 `timeout_seconds + 15s` 余量派生，若工作流 step `timeout` 更短则以 step 为准；step 超时会按 `CategoryTimeout` 返回错误。
+- 资源不存在、权限不足等 API 错误仍按既有分类返回；仅做只读检查，不自动修复或重启任何资源。
+- 测试使用 fake clientset 覆盖正常 Ready、副本不足超时、轮询后变为 Ready、重启次数超阈值、Rollout stalled、期望副本为 0、终止中 Pod 忽略、输入校验与错误分类；并在集成测试中经 `WorkflowExecutor` 调度验证，尚未在真实 K3s 集群验证。
 
 ## Prometheus 工具（Phase 3.3）
 
@@ -414,5 +436,6 @@ opsflow/
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
 - Kubernetes / Prometheus / Jenkins 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用、`prometheus.enabled: true` 但 URL 无效，或 `jenkins.enabled: true` 但 URL 无效时服务启动报错退出。
 - `release.enabled: true` 时需同时配置 `jenkins.webhook_secret` 与 `release.workflow_id` / `release.job_workflows`；发布事件去重依赖 `release_events` 表（需应用 `000005` Migration）。
+- `kubernetes.release_check` 为请求内无状态轮询，不持久化轮询进度、不做自动修复；等待超时以 `healthy: false` 结构化结果返回，需由后续健康判定（Phase 4.4）决定整条发布工作流的结论。
 - 未注册工具的 run 会失败（业务错误，不重试）。
 - Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 与 Jenkins 工具及集成测试仅通过 `httptest.Server` 验证，尚未在真实实例查询；可选真实基础设施测试套件需 `OPSFLOW_INTEGRATION_*` 环境变量启用。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

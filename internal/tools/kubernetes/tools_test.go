@@ -136,6 +136,7 @@ func TestRegisterAllAndToolNames(t *testing.T) {
 		k8stools.Diagnose,
 		k8stools.PodEvents,
 		k8stools.PodStatus,
+		k8stools.ReleaseCheck,
 		k8stools.RolloutStatus,
 	}
 	got := registry.Names()
