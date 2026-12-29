@@ -67,3 +67,38 @@ release:
   job_workflows: {}
   # Build status that triggers a workflow (case-insensitive).
   trigger_on_status: SUCCESS
+
+notify:
+  # Push structured health reports to third-party channels after a run finishes.
+  enabled: false
+  # Run terminal statuses that trigger notifications: SUCCESS, FAILED, CANCELLED.
+  on_status: ["SUCCESS", "FAILED"]
+  # Per-channel send timeout in seconds.
+  timeout_seconds: 10
+  # Generic JSON webhook channel; leave url empty to disable.
+  # Optional secret signs the raw body with HMAC-SHA256 (X-OpsFlow-Signature).
+  webhook:
+    url: ""
+    secret: ""
+  wecom:
+    # WeCom group robot webhook URL; leave empty to disable this channel.
+    group_webhook_url: ""
+    # WeCom self-built app message; set corp_id, corp_secret and agent_id together.
+    app:
+      corp_id: ""
+      corp_secret: ""
+      agent_id: 0
+      to_user: "@all"
+      to_party: ""
+      to_tag: ""
+  # SMTP email channel; leave host empty to disable.
+  # QQ mail example: host smtp.qq.com, port 465, security ssl,
+  # username/from your QQ email, password the SMTP authorization code (not login password).
+  smtp:
+    host: ""
+    port: 0            # 0 uses 465; port 465 defaults to ssl, other ports default to starttls
+    username: ""
+    password: ""       # prefer OPSFLOW_NOTIFY_SMTP_PASSWORD
+    from: ""           # optional; defaults to username
+    to: []             # one or more recipients
+    security: ""       # ssl (implicit TLS) / starttls / none (local testing only)

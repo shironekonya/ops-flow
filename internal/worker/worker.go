@@ -37,7 +37,20 @@ type Config struct {
 	Concurrency int
 	QueueSize   int
 	Logger      *slog.Logger
+	// Observer is notified after a run reaches a terminal state. It is optional.
+	Observer RunObserver
 }
+
+// RunObserver receives terminal run IDs. Implementations are expected to bound
+// their own work with ctx and must not assume the run context is still alive.
+type RunObserver interface {
+	RunFinished(ctx context.Context, runID string)
+}
+
+// observerTimeout bounds synchronous work done by the observer callback; it is
+// detached from the run context so terminal reports can still be recorded
+// during shutdown.
+const observerTimeout = 10 * time.Second
 
 func (c Config) withDefaults() Config {
 	if c.Concurrency <= 0 {
@@ -265,8 +278,12 @@ func (w *Worker) Cancel(ctx context.Context, runID string) error {
 	cancel, executing = w.running[runID]
 	w.mu.Unlock()
 	if executing {
+		// The consumer will observe the terminal state after its execution
+		// context is canceled, so the observer is notified there.
 		cancel()
+		return nil
 	}
+	w.notifyFinished(runID)
 	return nil
 }
 
@@ -370,6 +387,18 @@ func (w *Worker) process(runID string) {
 	if err := w.executor.ExecuteExisting(runCtx, run, run.Steps); err != nil {
 		w.cfg.Logger.Error("execute workflow run", "run_id", runID, "error", err)
 	}
+	w.notifyFinished(runID)
+}
+
+// notifyFinished invokes the optional run observer with a fresh bounded
+// context so a canceled run context never prevents report persistence.
+func (w *Worker) notifyFinished(runID string) {
+	if w.cfg.Observer == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), observerTimeout)
+	defer cancel()
+	w.cfg.Observer.RunFinished(ctx, runID)
 }
 
 func (w *Worker) removeInflight(runID string) {

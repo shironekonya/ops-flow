@@ -19,7 +19,7 @@
 - `WorkflowExecutor` / `StepExecutor`：顺序执行、状态更新、输入输出传递、执行记录持久化、上下文取消与超时控制
 - `Worker`：异步任务提交与消费、并发控制、重复任务保护、状态查询、启动恢复、单任务取消与优雅停机
 - 失败处理：可配置重试与重试间隔、工作流最大执行时间、失败终止 / 失败跳过、业务与系统错误区分、取消执行
-- 工作流 HTTP API：7 个端点覆盖创建、查询、提交执行、步骤查询与取消
+- 工作流 HTTP API：8 个端点覆盖创建、查询、提交执行、步骤查询、报告查询与取消
 - Kubernetes 只读工具（基于 client-go）：`kubernetes.deployment_status`、`kubernetes.pod_status`、`kubernetes.pod_events`、`kubernetes.rollout_status`、`kubernetes.diagnose`、`kubernetes.release_check`（轮询等待发布就绪）
 - Kubernetes 故障识别：7 类异常信号（Pending、CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本数不足、Deployment 发布失败）与聚合诊断
 - Prometheus 只读查询工具（基于 HTTP API）：`prometheus.query`、`prometheus.query_range`、`prometheus.metrics_check`，含 PromQL 模板、查询超时、结果归一化与发布指标验证
@@ -29,7 +29,9 @@
 - 发布事件接入：从已验签的 Jenkins Webhook 提取 Job/Build/应用/环境，关联工作流并自动触发，基于 `release_events` 去重键实现幂等
 - 发布检查：`kubernetes.release_check` 轮询 Deployment 直到副本数、Pod Ready、容器重启次数与 Rollout 状态全部满足，支持可配置的轮询间隔与等待超时
 - 指标验证：`prometheus.metrics_check` 多次采样应用可用性、HTTP 错误率、CPU、内存，按可配置阈值判定，支持发布前后基线对比与无指标数据识别
-- SIGINT / SIGTERM 优雅关闭
+- 健康报告（Phase 4.4）：run 进入终态后由 Worker Observer 回调汇总步骤输出，按确定性规则判定 `passed` / `failed` 并持久化到 `health_reports`，通过 `GET /api/v1/runs/{id}/report` 查询
+- 结果通知（Phase 4.5）：按 `notify.*` 配置异步推送健康报告到通用 Webhook（HMAC 签名）、企业微信群机器人、企业微信应用消息与 SMTP 邮件，单渠道失败隔离
+- SIGINT / SIGTERM 优雅关闭（停机时等待异步通知发送完成）
 
 当前仓库不包含审批与回滚；Kubernetes / Prometheus / Jenkins 工具默认不注册，需分别配置 `kubernetes.enabled: true`（具备可用 kubeconfig）、`prometheus.enabled: true`（配置 `prometheus.url`）与 `jenkins.enabled: true`（配置 `jenkins.url`）；Webhook 端点需配置 `jenkins.webhook_secret` 才可用，自动触发工作流需 `release.enabled: true`。
 
@@ -88,13 +90,14 @@ Phase 1.2 定义了 `Workflow`、`WorkflowRun`、`Step`、`StepRun` 结构体、
 OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=disable' make migrate
 ```
 
-Migration 文件位于 `migrations/`，按顺序为 `000001`（三张基础表）、`000002`（`workflow_runs` 的执行载荷列 `steps`、`input`）、`000003`（`workflow_runs.max_execution_time`、`step_runs.attempts`）、`000004`（`workflows.max_execution_time`）、`000005`（`release_events` 发布事件去重表）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
+Migration 文件位于 `migrations/`，按顺序为 `000001`（三张基础表）、`000002`（`workflow_runs` 的执行载荷列 `steps`、`input`）、`000003`（`workflow_runs.max_execution_time`、`step_runs.attempts`）、`000004`（`workflows.max_execution_time`）、`000005`（`release_events` 发布事件去重表）、`000006`（`health_reports` 健康报告表）。表结构说明见 [docs/DATA_MODEL.md](docs/DATA_MODEL.md)。
 
-三个 Repository 均提供基础 CRUD：
+四个 Repository 均提供基础 CRUD：
 
 - `WorkflowRepository`：`Create` / `GetByID` / `List` / `Update` / `Delete`
 - `WorkflowRunRepository`：`Create` / `GetByID` / `ListByWorkflowID` / `Update` / `Delete`
 - `StepRunRepository`：`Create` / `GetByID` / `ListByRunID` / `Update` / `Delete`
+- `HealthReportRepository`：`Save`（按 `run_id` 幂等 upsert）/ `GetByRunID`（不存在返回 `repository.ErrNotFound`）
 
 `Create` 要求调用方提供实体 ID，本阶段不实现 ID 生成。未找到记录返回 `repository.ErrNotFound`。
 
@@ -184,7 +187,7 @@ Phase 2.3 在 `internal/worker` 实现了异步 Worker：
 
 ## 工作流 API
 
-Phase 2.5 在 `internal/api/handler` 与 `internal/api/router` 实现了 7 个端点：
+Phase 2.5 在 `internal/api/handler` 与 `internal/api/router` 实现了 7 个端点；Phase 4.4 追加健康报告查询端点（共 8 个）：
 
 | 方法 | 路径 | 说明 | 成功状态码 |
 | --- | --- | --- | --- |
@@ -194,6 +197,7 @@ Phase 2.5 在 `internal/api/handler` 与 `internal/api/router` 实现了 7 个�
 | `POST` | `/api/v1/workflows/{id}/runs` | 提交异步执行，返回 `run_id` | `201` |
 | `GET` | `/api/v1/runs/{id}` | 查询运行状态与载荷 | `200` |
 | `GET` | `/api/v1/runs/{id}/steps` | 查询该 run 的步骤执行记录 | `200` |
+| `GET` | `/api/v1/runs/{id}/report` | 查询该 run 的健康报告（尚未生成返回 `404`） | `200` |
 | `POST` | `/api/v1/runs/{id}/cancel` | 取消运行中或排队中的 run | `200` |
 
 创建工作流请求体与 [工作流 YAML Schema](#工作流定义) 字段一致，例如：
@@ -347,6 +351,40 @@ Phase 3.4 基于 Jenkins REST API 实现了 3 个只读工具（位于 `internal
 - **run 输入**：包含 `job_name`、`build_number`、`application`、`environment`、`status`、`build_url`、`dedup_key`，供后续发布检查步骤使用。
 - 不引入事件总线或消息队列，不触发 Jenkins 构建。
 
+## 健康报告（Phase 4.4）
+
+run 进入终态后，Worker 通过 `Observer`（`worker.RunObserver`）回调 `report.Service.RunFinished`，同步构建报告并写入 `health_reports`，再由独立 goroutine 异步触发通知。实现位于 `internal/report`、`internal/model/report.go` 与 `internal/repository/health_report.go`。
+
+- **触发时机**：`SUCCESS` / `FAILED` / `CANCELLED` 三种终态都会生成报告；排队中的 run 被取消时由 `Worker.Cancel` 直接触发，执行中的 run 由 consumer 在 executor 返回后触发；回调使用独立的 10 秒超时 context，不受 run 取消与停机影响。
+- **确定性规则**：不评分、不调用 LLM，结果只有 `passed` / `failed`。硬性失败条件：
+  - run 为 `FAILED`（或 `SUCCESS` 但存在失败步骤）；
+  - run 为 `CANCELLED`；
+  - 任一 `kubernetes.release_check` 输出 `healthy=false`；
+  - 任一 `kubernetes.diagnose` 输出 `healthy=false`；
+  - 任一 `prometheus.metrics_check` 输出 `healthy=false`（含 `no_data`）；
+  - run 为 `SUCCESS` 但没有任何可识别的健康检查输出（`no_health_checks`）。
+- **原因码**：`run_failed`、`run_cancelled`、`kubernetes_unhealthy`、`diagnosis_unhealthy`、`prometheus_unhealthy`、`no_health_checks`，每项带中文说明。
+- **报告结构**（`report.Report`）：`run_id`、`workflow_id`、`run_status`、`result`、`healthy`、`reasons[]`、`release`（从 run `input` 提取的 `job_name` / `build_number` / `build_status` / `build_url` / `application` / `environment`）、`started_at`、`finished_at`、`duration_ms`、`kubernetes`（发布检查与诊断汇总）、`prometheus`（指标检查、失败指标值/阈值、无数据指标）、`failed_steps[]`、`summary`（中文一句话结论）、`generated_at`。
+- **步骤顺序**：按 `run.Steps` 的定义顺序排序，不依赖数据库返回顺序；输出同时兼容内存中的 `map[string]any` 与 JSON 往返后的 `map[string]any`（`[]any` / `float64`）。
+- **持久化**：`health_reports` 以 `run_id` 为主键，`report JSONB` 保存完整报告，`Save` 使用 `ON CONFLICT (run_id) DO UPDATE` 幂等覆盖；报告生成或保存失败只记日志，不影响通知与其他流程。
+- **查询**：`GET /api/v1/runs/{id}/report` 返回保存的报告 JSON；未生成返回 `404 {"error":"report not found"}`；未配置数据库返回 `503`。
+
+## 结果通知（Phase 4.5）
+
+`internal/notify` 实现 `report.Notifier`，由 `notify.*` 配置控制（默认 `enabled: false`）：
+
+- **过滤**：仅当 `notify.enabled: true` 且 run 终态在 `notify.on_status` 中（大小写不敏感，默认 `SUCCESS`、`FAILED`，可加 `CANCELLED`）时发送。
+- **分发方式**：每个渠道使用独立的超时 context 依次发送，单渠道失败只记录日志，不阻断其他渠道；`Notify` 异步执行并带 panic 恢复；`Service.Wait()` 供测试与优雅停机等待发送完成。
+- **渠道**（按配置字段自动启用，只配置其中一个也可工作）：
+  - **通用 Webhook**（`notify.webhook.url`）：`POST` JSON 信封 `{event:"workflow.report", sent_at, title, result, summary, report}`；`notify.webhook.secret` 非空时附加请求头 `X-OpsFlow-Signature: sha256=<HMAC-SHA256(secret, body) 十六进制>`；要求响应 2xx。
+  - **企业微信群机器人**（`notify.wecom.group_webhook_url`）：`POST {"msgtype":"markdown","markdown":{"content":"..."}}`，校验响应 `errcode == 0`；markdown 内容按 UTF-8 边界截断至 4000 字节（截断时追加 `...(内容已截断)`）。
+  - **企业微信应用消息**（`notify.wecom.app.*`）：先用 `corp_id` + `corp_secret` 调 `GET /cgi-bin/gettoken` 获取 `access_token` 并在内存缓存（TTL 为 `expires_in` 减 5 分钟余量），再 `POST /cgi-bin/message/send` 发送 `markdown` 消息（含 `touser` / `toparty` / `totag` / `agentid`）；markdown 上限 2000 字节；遇 `errcode` 40014 / 42001（token 无效或过期）强制刷新 token 重试一次，其他错误不重试；错误信息不包含 `corp_secret`。
+  - **SMTP 邮件**（`notify.smtp.*`）：标准库 `net/smtp` 发送纯文本 UTF-8 邮件（正文 base64，主题 RFC 2047 Q 编码，正文复用 IM 渠道的报告 Markdown，上限 64 KiB）；`security` 支持 `ssl`（隐式 TLS，QQ 邮箱 465）、`starttls`（如 587）与 `none`（仅本地测试）；`port` 默认 465，`security` 为空时 465 推断为 `ssl`、其他端口推断为 `starttls`；`from` 省略时默认等于 `username`（仅取邮箱地址部分）；`to` 支持多个收件人，逐个执行 `RCPT TO`；使用 `AUTH PLAIN` 认证，错误信息不包含 `password`。QQ 邮箱需使用 SMTP 授权码而非登录密码。
+- **消息内容**：标题为「OpsFlow 发布验证通过/失败 - <job>」或通用 run 标题，正文含工作流、Run、执行状态、结论、耗时、应用/环境/构建/构建链接、摘要、失败原因、Kubernetes 检查与诊断、Prometheus 指标（失败指标值/阈值、无数据）、失败步骤及报告详情接口路径。
+- **启动校验**：`notify.enabled: true` 时至少配置一个渠道；`notify.timeout_seconds` 必须大于 0；Webhook URL 需为 http/https；`on_status` 仅允许 `SUCCESS` / `FAILED` / `CANCELLED`（大小写不敏感、自动去重）；企业微信应用凭据必须成套（`corp_id` + `corp_secret` + 正整数 `agent_id` + 至少一个接收人 `to_user` / `to_party` / `to_tag`）；SMTP 任一字段出现时要求 `host`、`username`、`password` 与至少一个 `to` 收件人齐全，端口 1～65535，`from` 与每个收件人需为合法邮箱地址，`security` 仅允许 `ssl` / `starttls` / `none`。
+- 通知为尽力投递，不重试、不落发送记录表；不内置个人微信推送（个人微信无官方机器人接口，可经第三方中转或本地模拟验证）。
+- **本地模拟接收端**：`go run ./cmd/mock-webhook -addr 127.0.0.1:18080 -secret <secret>` 启动本地 HTTP 接收端，校验 `X-OpsFlow-Signature` 并打印通知信封与摘要；将 `notify.webhook.url` 指向 `http://127.0.0.1:18080/hook` 即可离线验证通知链路（`-quiet` 仅打印摘要，未配置 `-secret` 时跳过验签）。
+
 ## 配置
 
 默认配置文件为 `configs/config.yaml`，模板为 `configs/config.example.yaml`。
@@ -393,6 +431,25 @@ Phase 3.4 基于 Jenkins REST API 实现了 3 个只读工具（位于 `internal
 | `release.workflow_id` | `OPSFLOW_RELEASE_WORKFLOW_ID` | 空 |
 | `release.job_workflows` | —（仅 YAML） | 空 |
 | `release.trigger_on_status` | `OPSFLOW_RELEASE_TRIGGER_ON_STATUS` | `SUCCESS` |
+| `notify.enabled` | `OPSFLOW_NOTIFY_ENABLED` | `false` |
+| `notify.on_status` | `OPSFLOW_NOTIFY_ON_STATUS`（逗号分隔） | `SUCCESS,FAILED` |
+| `notify.timeout_seconds` | `OPSFLOW_NOTIFY_TIMEOUT_SECONDS` | `10` |
+| `notify.webhook.url` | `OPSFLOW_NOTIFY_WEBHOOK_URL` | 空 |
+| `notify.webhook.secret` | `OPSFLOW_NOTIFY_WEBHOOK_SECRET` | 空（不签名） |
+| `notify.wecom.group_webhook_url` | `OPSFLOW_NOTIFY_WECOM_GROUP_WEBHOOK_URL` | 空 |
+| `notify.wecom.app.corp_id` | `OPSFLOW_NOTIFY_WECOM_CORP_ID` | 空 |
+| `notify.wecom.app.corp_secret` | `OPSFLOW_NOTIFY_WECOM_CORP_SECRET` | 空 |
+| `notify.wecom.app.agent_id` | `OPSFLOW_NOTIFY_WECOM_AGENT_ID` | `0` |
+| `notify.wecom.app.to_user` | `OPSFLOW_NOTIFY_WECOM_TO_USER` | `@all` |
+| `notify.wecom.app.to_party` | `OPSFLOW_NOTIFY_WECOM_TO_PARTY` | 空 |
+| `notify.wecom.app.to_tag` | `OPSFLOW_NOTIFY_WECOM_TO_TAG` | 空 |
+| `notify.smtp.host` | `OPSFLOW_NOTIFY_SMTP_HOST` | 空 |
+| `notify.smtp.port` | `OPSFLOW_NOTIFY_SMTP_PORT` | `465`（校验时补默认值） |
+| `notify.smtp.username` | `OPSFLOW_NOTIFY_SMTP_USERNAME` | 空 |
+| `notify.smtp.password` | `OPSFLOW_NOTIFY_SMTP_PASSWORD` | 空（推荐用环境变量注入，QQ 邮箱填授权码） |
+| `notify.smtp.from` | `OPSFLOW_NOTIFY_SMTP_FROM` | 空（默认同 `username`） |
+| `notify.smtp.to` | `OPSFLOW_NOTIFY_SMTP_TO`（逗号分隔） | 空 |
+| `notify.smtp.security` | `OPSFLOW_NOTIFY_SMTP_SECURITY` | 空（465 默认 `ssl`，其他端口默认 `starttls`） |
 
 支持的日志级别：`debug`、`info`、`warn`、`error`。  
 支持的日志格式：`json`、`text`。
@@ -420,6 +477,7 @@ make clean   # 删除构建产物
 opsflow/
 ├── cmd/
 │   ├── migrate/main.go
+│   ├── mock-webhook/main.go
 │   └── server/main.go
 ├── internal/
 │   ├── api/
@@ -432,8 +490,10 @@ opsflow/
 │   ├── jenkinsclient/
 │   ├── k8sclient/
 │   ├── model/
+│   ├── notify/            # 第三方通知渠道（Webhook / 企业微信 / SMTP 邮件）
 │   ├── promclient/
 │   ├── release/
+│   ├── report/            # 健康报告构建、持久化与通知分发
 │   ├── repository/
 │   ├── tools/
 │   │   ├── jenkins/
@@ -461,7 +521,9 @@ opsflow/
 - Worker 的 Run ID 由 `crypto/rand` 生成（进程内唯一，无持久化序列）。
 - Kubernetes / Prometheus / Jenkins 工具默认不注册；`kubernetes.enabled: true` 但 kubeconfig 不可用、`prometheus.enabled: true` 但 URL 无效，或 `jenkins.enabled: true` 但 URL 无效时服务启动报错退出。
 - `release.enabled: true` 时需同时配置 `jenkins.webhook_secret` 与 `release.workflow_id` / `release.job_workflows`；发布事件去重依赖 `release_events` 表（需应用 `000005` Migration）。
-- `kubernetes.release_check` 为请求内无状态轮询，不持久化轮询进度、不做自动修复；等待超时以 `healthy: false` 结构化结果返回，需由后续健康判定（Phase 4.4）决定整条发布工作流的结论。
-- `prometheus.metrics_check` 使用固定指标的确定性阈值与中位数聚合，不做动态阈值或告警规则管理；无指标数据按 `no_data` 计入不健康，基线对比仅在配置 `baseline_tolerance` 且基线非 0 时参与失败判定；结果不持久化，同样交由 Phase 4.4 汇总。
+- `kubernetes.release_check` 为请求内无状态轮询，不持久化轮询进度、不做自动修复；等待超时以 `healthy: false` 结构化结果返回，由 Phase 4.4 健康报告汇总为整条发布工作流的结论。
+- `prometheus.metrics_check` 使用固定指标的确定性阈值与中位数聚合，不做动态阈值或告警规则管理；无指标数据按 `no_data` 计入不健康，基线对比仅在配置 `baseline_tolerance` 且基线非 0 时参与失败判定；结果不持久化，由 Phase 4.4 从步骤输出汇总。
+- 健康报告为确定性规则汇总，不评分、不自动修复；`health_reports` 依赖 `000006` Migration，本机无真实 PostgreSQL 未验证迁移应用；报告仅按 run 终态生成一次，不提供历史版本或重算接口。
+- 通知支持通用 Webhook、企业微信群机器人、企业微信应用消息与 SMTP 邮件四类渠道，不内置个人微信推送；异步尽力投递，失败只记日志、不重试、无发送记录表；企业微信渠道仅用 `httptest.Server` 验证，SMTP 渠道仅用本地假 SMTP 服务器验证，均未接入真实外部服务测试。
 - 未注册工具的 run 会失败（业务错误，不重试）。
 - Kubernetes 工具与故障识别仅通过 fake clientset 故障注入测试验证，尚未在真实 K3s 集群读取资源；Prometheus 与 Jenkins 工具及集成测试仅通过 `httptest.Server` 验证，尚未在真实实例查询；可选真实基础设施测试套件需 `OPSFLOW_INTEGRATION_*` 环境变量启用。执行引擎、Worker、工作流 API 与 Schema 尚未接入真实数据库运行。

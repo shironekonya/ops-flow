@@ -14,10 +14,11 @@ OpsFlow 是单个无状态 HTTP 进程加一个一次性迁移命令，状态全
   （Webhook）     └──────────────────────────────┘  │
                                                     ▼
   运维/CI ───────▶ 反向代理 ──────────────────▶ opsflow (:8080)
-   （工作流 API）                                │  ├─ PostgreSQL（工作流、run、步骤、发布去重）
+   （工作流 API）                                │  ├─ PostgreSQL（工作流、run、步骤、发布去重、健康报告）
                                                  │  ├─ Kubernetes API（只读）
                                                  │  ├─ Prometheus HTTP API（只读查询）
-                                                 │  └─ Jenkins REST API（只读查询）
+                                                 │  ├─ Jenkins REST API（只读查询）
+                                                 │  └─ 通知目标（可选：通用 Webhook / 企业微信 / SMTP 邮件）
                                                  │
                               opsflow-migrate ───┘（一次性，执行 migrations/*.up.sql）
 ```
@@ -52,6 +53,9 @@ OpsFlow 是单个无状态 HTTP 进程加一个一次性迁移命令，状态全
 | opsflow → K8s API Server | API Server（或 in-cluster Service） | 6443 | 只读查询 Deployment / Pod / Event / ReplicaSet |
 | opsflow → Prometheus | `prometheus.url` | 9090（按实际） | 查询与指标验证 |
 | opsflow → Jenkins | `jenkins.url` | 80/443（按实际） | Job / Build / 控制台日志查询 |
+| opsflow → 通用 Webhook | `notify.webhook.url` | 80/443（按实际） | 推送健康报告（已启用时） |
+| opsflow → 企业微信 | `qyapi.weixin.qq.com`（固定域名） | 443 | 群机器人 Webhook 与自建应用消息（已启用时） |
+| opsflow → SMTP 邮件服务器 | `notify.smtp.host`（如 QQ 邮箱 `smtp.qq.com`） | 465（ssl）或 587（starttls） | 发送健康报告邮件（已启用时） |
 | Jenkins → opsflow | `POST /api/v1/webhooks/jenkins` | 8080 或反代 443 | 发布事件回调 |
 | 运维/CI → opsflow | `/api/v1/*`、`/healthz`、`/readyz` | 8080 或反代 443 | 工作流管理与健康探测 |
 
@@ -64,6 +68,10 @@ OpsFlow 是单个无状态 HTTP 进程加一个一次性迁移命令，状态全
 | Prometheus 账号或 Token | `prometheus.username/password` 或 `prometheus.bearer_token` | 只读查询接口（`/api/v1/query`、`/api/v1/query_range`） |
 | Jenkins 用户名 + API Token | `jenkins.username` / `jenkins.api_token` | 只读（查看 Job、Build 与构建日志） |
 | Webhook Secret | `jenkins.webhook_secret` | 与 Jenkins Webhook 配置中的 Secret 相同，随机生成（如 `openssl rand -hex 32`） |
+| 通知 Webhook Secret | `notify.webhook.secret` | 可选；非空时用于生成 `X-OpsFlow-Signature`，由接收端校验 |
+| 企业微信群机器人 Key | `notify.wecom.group_webhook_url` | 群机器人 Webhook 地址，视为敏感凭据 |
+| 企业微信自建应用凭据 | `notify.wecom.app.corp_id` / `corp_secret` / `agent_id` | 仅允许发送消息的应用，`corp_secret` 需严格保密 |
+| QQ 邮箱 SMTP 授权码 | `notify.smtp.password` / `OPSFLOW_NOTIFY_SMTP_PASSWORD` | 在 QQ 邮箱「设置 → 账号 → POP3/IMAP/SMTP 服务」开启 SMTP 后生成，不是 QQ 登录密码；只填 `smtp.qq.com` 的发送账号与收件人 |
 
 ## 3. 构建产物
 
@@ -113,7 +121,8 @@ sudo chown -R opsflow:opsflow /opt/opsflow
 └── migrations/
     ├── 000001_create_phase1_tables.up.sql
     ├── ...
-    └── 000005_release_events.up.sql
+    ├── 000005_release_events.up.sql
+    └── 000006_health_reports.up.sql
 /etc/opsflow/
 ├── config.yaml        # 非敏感配置，0640 root:opsflow
 └── opsflow.env        # 敏感环境变量，0600 root:opsflow
@@ -143,7 +152,7 @@ OPSFLOW_DATABASE_DSN='postgres://opsflow:<URL编码后的密码>@db.internal:543
 - 密码含 `@`、`:`、`/`、`#` 等字符时必须做 URL 编码。
 - 生产环境建议 DSN 带 `sslmode=require`（或 `verify-full`）；同机部署才考虑 `disable`。
 - 迁移文件全部使用 `IF NOT EXISTS` 写法，重复执行不会破坏已有表结构；但仓库**没有**迁移版本记录表，不会跳过已应用文件，而是全部重放。不要手工修改已发布的迁移文件。
-- 迁移后数据库表：`workflows`、`workflow_runs`、`step_runs`、`release_events`。字段说明见 [DATA_MODEL.md](DATA_MODEL.md)。
+- 迁移后数据库表：`workflows`、`workflow_runs`、`step_runs`、`release_events`、`health_reports`。字段说明见 [DATA_MODEL.md](DATA_MODEL.md)。
 - 迁移命令连接数据库的 Ping 超时为 5 秒，整体执行超时 30 秒；连不上会直接报错退出。
 
 ### 5.3 服务启动时的数据库行为
@@ -206,6 +215,31 @@ release:
   job_workflows:                      # 按 Jenkins Job 覆盖，注意仅支持 YAML（无环境变量）
     deploy-app: "wf-yyyyyyyy"
   trigger_on_status: SUCCESS
+
+notify:
+  enabled: true                        # 关闭时仍会生成并持久化健康报告，但不推送
+  on_status: [SUCCESS, FAILED]         # 终态过滤，可加 CANCELLED；大小写不敏感
+  timeout_seconds: 10                  # 单个渠道的发送超时
+  webhook:
+    url: ""                            # 通用 Webhook 地址，由环境变量注入或直接填写
+    secret: ""                         # 非空时加 X-OpsFlow-Signature: sha256=<hmac>
+  wecom:
+    group_webhook_url: ""              # 群机器人 Webhook，由环境变量注入
+    app:                               # 企业微信自建应用消息，三个凭据需成套
+      corp_id: ""
+      corp_secret: ""
+      agent_id: 0                      # 正整数，如 1000002
+      to_user: "@all"                  # 默认 @all；也可填 to_party / to_tag
+      to_party: ""
+      to_tag: ""
+  smtp:                                # QQ 邮箱示例；不需要邮件渠道时整段留空即可
+    host: "smtp.qq.com"                # 按实际邮箱服务商填写，QQ 邮箱为 smtp.qq.com
+    port: 465                          # 465=ssl（隐式 TLS），587=starttls
+    username: ""                       # 发件邮箱地址，由环境变量注入
+    password: ""                       # SMTP 授权码，由环境变量注入
+    from: ""                           # 省略时使用 username
+    to: []                             # 一个或多个收件人邮箱
+    security: "ssl"                    # ssl / starttls / none（仅本地测试）
 ```
 
 `/etc/opsflow/opsflow.env`（`chmod 600`、`chown root:opsflow`）：
@@ -216,6 +250,24 @@ OPSFLOW_PROMETHEUS_BEARER_TOKEN=<token>
 OPSFLOW_JENKINS_USERNAME=opsflow-ro
 OPSFLOW_JENKINS_API_TOKEN=<api-token>
 OPSFLOW_JENKINS_WEBHOOK_SECRET=<random-secret>
+# 结果通知（按实际启用的渠道填写；至少配置一个渠道）
+OPSFLOW_NOTIFY_ENABLED=true
+OPSFLOW_NOTIFY_ON_STATUS=SUCCESS,FAILED
+OPSFLOW_NOTIFY_WEBHOOK_URL=https://hooks.internal/opsflow
+OPSFLOW_NOTIFY_WEBHOOK_SECRET=<random-secret>
+OPSFLOW_NOTIFY_WECOM_GROUP_WEBHOOK_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
+OPSFLOW_NOTIFY_WECOM_CORP_ID=ww<corpid>
+OPSFLOW_NOTIFY_WECOM_CORP_SECRET=<corp-secret>
+OPSFLOW_NOTIFY_WECOM_AGENT_ID=1000002
+OPSFLOW_NOTIFY_WECOM_TO_USER=@all
+# QQ 邮箱 SMTP（不需要可整组删除）
+OPSFLOW_NOTIFY_SMTP_HOST=smtp.qq.com
+OPSFLOW_NOTIFY_SMTP_PORT=465
+OPSFLOW_NOTIFY_SMTP_USERNAME=<your-qq>@qq.com
+OPSFLOW_NOTIFY_SMTP_PASSWORD=<qq-smtp-auth-code>
+OPSFLOW_NOTIFY_SMTP_FROM=<your-qq>@qq.com
+OPSFLOW_NOTIFY_SMTP_TO=<recipient>@qq.com
+OPSFLOW_NOTIFY_SMTP_SECURITY=ssl
 ```
 
 ### 6.2 配置加载与校验规则
@@ -227,6 +279,9 @@ OPSFLOW_JENKINS_WEBHOOK_SECRET=<random-secret>
 - `prometheus.enabled: true` 但 `prometheus.url` 为空；`prometheus.username` 与 `prometheus.bearer_token` 同时设置。
 - `jenkins.enabled: true` 但 `jenkins.url` 为空；`jenkins.username` 与 `jenkins.api_token` 只设置了其中一个。
 - `release.enabled: true` 但 `jenkins.webhook_secret` 为空，或 `release.workflow_id` 与 `release.job_workflows` 都为空。
+- `notify.enabled: true` 但四个渠道（webhook / 企业微信 / SMTP / 企业微信应用）都未配置；`notify.webhook.url` / `notify.wecom.group_webhook_url` 非空但不是 http/https；`notify.on_status` 含非法状态（仅允许 `SUCCESS` / `FAILED` / `CANCELLED`）；`notify.timeout_seconds <= 0`；`agent_id < 0`。
+- 企业微信应用凭据只填了一部分：`corp_id` / `corp_secret` / 正整数 `agent_id` / `to_user`、`to_party`、`to_tag` 至少一个；只要改动了应用渠道任一字段（包括把 `to_user` 从默认 `@all` 改成其他值），整套凭据与接收人必须完整。
+- SMTP 渠道任一字段出现但不完整（缺 `host` / `username` / `password` 或 `to` 为空）；`smtp.port` 不在 1～65535；`smtp.security` 不是 `ssl` / `starttls` / `none`；`smtp.from` 或 `smtp.to` 中含非法邮箱地址。
 - `database.max_idle_conns > database.max_open_conns`；超时/连接数等正整数项 `<= 0`；`log.level` 不在 `debug/info/warn/error`；`log.format` 不在 `json/text`。
 - 环境变量中的整型/布尔值格式错误，或字符串项为空。
 
@@ -320,6 +375,18 @@ roleRef:
 
 4. 触发前请先通过 API 创建好目标工作流并拿到 `wf-...` ID，填入 `release.workflow_id` 或 `job_workflows`。
 
+### 7.5 结果通知配置
+
+健康报告在 run 进入终态后由 `report.Service` 生成并写入 `health_reports`（无需额外配置，只需 `000006` Migration）；第三方推送由 `notify.*` 控制：
+
+- **启用与过滤**：`notify.enabled: true` 后生效；`notify.on_status` 默认 `[SUCCESS, FAILED]`，需要取消也通知时追加 `CANCELLED`。未启用时报告仍照常落库，可通过 `GET /api/v1/runs/{id}/report` 查询。
+- **通用 Webhook**：填写 `notify.webhook.url`。请求为 `POST` JSON，结构为 `{event:"workflow.report", sent_at, title, result, summary, report}`；`notify.webhook.secret` 非空时附带 `X-OpsFlow-Signature: sha256=<hex>`，接收端应按原始请求体重算 HMAC-SHA256 比对。响应需为 2xx。
+- **企业微信群机器人**：在企业微信群中添加群机器人，复制 Webhook 地址填入 `notify.wecom.group_webhook_url`（或 `OPSFLOW_NOTIFY_WECOM_GROUP_WEBHOOK_URL`）。消息类型为 `markdown`，超过 4000 字节会按 UTF-8 边界截断并追加提示。响应 `errcode` 非 0 视为失败。
+- **企业微信应用消息**：在企业微信管理后台创建自建应用，获取 `corp_id`（我的企业 → 企业 ID）、`corp_secret`（应用 Secret）与 `agent_id`，填入 `notify.wecom.app.*`；接收人默认 `to_user: "@all"`，可改为指定成员/部门/标签（`to_party` / `to_tag`）。服务会调用 `gettoken` 获取 `access_token` 并内存缓存（提前 5 分钟过期），消息类型同样为 `markdown`（上限 2000 字节），遇 `40014` / `42001`（token 无效/过期）会刷新 token 重试一次。请确保服务器能访问 `https://qyapi.weixin.qq.com`，并在企业微信后台把服务器出口 IP 加入应用的可信 IP 列表。
+- **SMTP 邮件**：填写 `notify.smtp.*` 或 `OPSFLOW_NOTIFY_SMTP_*`。以 QQ 邮箱为例：在 QQ 邮箱「设置 → 账号」中开启 POP3/IMAP/SMTP 服务并生成**授权码**，配置 `host: smtp.qq.com`、`port: 465`、`security: ssl`、`username/from` 为你的 QQ 邮箱地址、`password` 为授权码、`to` 填收件邮箱（可填自己或其他邮箱）。服务以 UTF-8 纯文本 + base64 正文发送邮件（主题为报告标题，正文复用报告 Markdown，超过 64 KiB 截断），使用 `AUTH PLAIN` 认证；`from` 省略时取 `username`；端口 465 默认 `ssl`，其他端口默认 `starttls`；`none` 仅用于本地假 SMTP 测试。日志错误中不会输出授权码。
+- **多渠道路由与隔离**：四个渠道可同时配置，各自独立超时顺序发送；某渠道失败只记录日志（含渠道名与错误），不影响其他渠道与主执行流程；通知不重试、不落发送记录表，属于尽力投递。
+- **优雅停机**：停机时先停止 Worker，再在剩余停机预算内等待已触发的通知 goroutine 完成；预算不足时未发完的通知会被丢弃。
+
 ## 8. 启动与 systemd 托管
 
 先在前台试运行确认配置加载与依赖连通：
@@ -332,7 +399,7 @@ sudo -E -u opsflow /opt/opsflow/bin/opsflow -config /etc/opsflow/config.yaml
 
 若 sudoers 禁止 `-E`，直接使用下方的 systemd 单元启动并查看日志即可。
 
-启动日志（JSON）应依次出现 `database connected`、已启用工具的 `... tools registered`、`worker started for workflow API`、`starting opsflow server`，若启用自动触发还会有 `release trigger enabled`。
+启动日志（JSON）应依次出现 `database connected`、已启用工具的 `... tools registered`、`worker started for workflow API`、`starting opsflow server`，若启用自动触发还会有 `release trigger enabled`，启用通知时会出现 `notifications enabled`（带 `on_status` 字段）。
 
 `/etc/systemd/system/opsflow.service`：
 
@@ -467,11 +534,27 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/workflows/<wf-id>/runs \
 # 3) 查询 run 与步骤（异步执行，稍后查询直至终态）
 curl -s http://127.0.0.1:8080/api/v1/runs/<run-id>
 curl -s http://127.0.0.1:8080/api/v1/runs/<run-id>/steps
+
+# 4) 查询健康报告（run 进入终态后生成；未生成返回 404）
+curl -s http://127.0.0.1:8080/api/v1/runs/<run-id>/report
 ```
 
-预期 run 从 `PENDING` 进入 `RUNNING`，最终为 `SUCCESS` 或 `FAILED`。若返回 `503`，检查 `database.dsn` / `OPSFLOW_DATABASE_DSN` 是否为空；若 run 失败且报错指向权限或资源不存在，回到第 7 节核对凭据。
+预期 run 从 `PENDING` 进入 `RUNNING`，最终为 `SUCCESS` 或 `FAILED`；报告返回 `result`（`passed` / `failed`）、`healthy`、`reasons` 与各工具汇总，且 `result` 与 `healthy` 应与 run 终态及步骤输出一致。若返回 `503`，检查 `database.dsn` / `OPSFLOW_DATABASE_DSN` 是否为空；若 run 失败且报错指向权限或资源不存在，回到第 7 节核对凭据。
 
-### 10.4 Webhook 验签自测
+### 10.4 通知自测
+
+启用 `notify.enabled: true` 后，触发一条会快速结束的 run（如上例），在 `GET /api/v1/runs/<run-id>/report` 返回 `200` 后观察：
+
+- 通用 Webhook 接收端收到 `event: "workflow.report"` 的 POST；若配置了 `secret`，校验 `X-OpsFlow-Signature` 与原始请求体的 HMAC-SHA256 一致。没有外部接收端时，可先用内置模拟接收端验证：
+  ```bash
+  go run ./cmd/mock-webhook -addr 127.0.0.1:18080 -secret test-secret
+  ```
+  并把 `notify.webhook.url` 设为 `http://127.0.0.1:18080/hook`、`notify.webhook.secret` 设为 `test-secret`；接收端会校验签名并打印通知信封与摘要（`-quiet` 只打印摘要，不带 `-secret` 跳过验签）。
+- 企业微信群收到 markdown 卡片；企业微信应用消息收到同格式消息；SMTP 收件箱收到主题为「OpsFlow 发布验证通过/失败 - <job>」的纯文本邮件（QQ 邮箱可发送给自己，注意查收垃圾箱）。发送成功时日志有 `health report notification sent`（带 `channel`、`run_id`、`result`，SMTP 渠道的 `channel` 为 `smtp`），失败时为 `send health report notification failed`（带 `channel` 与 `error`）。
+- 若 run 状态不在 `notify.on_status` 中（例如仅配置了 `SUCCESS` 而 run 失败），不应收到通知。
+- 通知为异步发送，报告可查询后稍有延迟属正常；单渠道失败不会影响报告与 run 状态。
+
+### 10.5 Webhook 验签自测
 
 ```bash
 BODY='{"name":"deploy-app","build":{"number":101,"status":"SUCCESS","url":"https://jenkins.internal/job/deploy-app/101/"}}'
@@ -528,6 +611,17 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/webhooks/jenkins \
 | 重启后原有 run 变成 `FAILED` | 上次进程异常退出遗留 `RUNNING`，启动恢复逻辑将其标记失败且不自动重跑 | 重新提交该 run |
 | 重启后原有 run 变成 `CANCELLED` | 优雅停机主动取消了在途 run | 升级前等待在途 run 结束，或重新提交 |
 | 提交 run 请求变慢或阻塞 | Worker 并发固定 1，队列缓冲 16 已满 | 等待排队 run 执行完成；持续出现需评估发布频率或调整 `cmd/server` 并发配置 |
+| 启动报 `invalid config ... notify` / `initialize notifier` | `notify.enabled: true` 但未配置任何渠道、URL 非法、`on_status` 非法或企业微信应用凭据不完整 | 对照第 6.2、7.5 节补全配置；环境变量中 `OPSFLOW_NOTIFY_*` 需完整成套 |
+| 报告接口返回 `404 report not found` | run 未进入终态或报告尚未生成（或 run 不存在且报告不存在） | 先确认 `GET /api/v1/runs/<id>` 为 `SUCCESS/FAILED/CANCELLED`；仍为 404 时查看日志中报告生成/保存错误 |
+| 报告接口返回 `503` | 未配置数据库或报告存储不可用 | 配置 DSN 并确认 `000006` Migration 已应用 |
+| 通知未送达（无日志也无消息） | `notify.enabled` 为 `false`、run 状态不在 `notify.on_status`、或渠道未配置 | 检查启动日志 `notifications enabled` 与 `on_status` 配置；搜索日志中 `health report notification`（成功 `sent` / 失败 `failed` + `channel` + `error`） |
+| 通用 Webhook 通知失败 | 接收端非 2xx、超时、URL 不可达或签名校验不通过 | 用 `curl` 直接访问 URL；核对接收端校验的是原始请求体与 `X-OpsFlow-Signature`；关注 `notify.timeout_seconds` |
+| 企业微信群机器人通知失败 | Webhook 地址错误、key 失效、消息被拒（`errcode` 非 0）或出站网络不通 | 核对 `group_webhook_url` 与日志中的 `errcode`/`errmsg`；确认服务器可访问 `qyapi.weixin.qq.com:443` |
+| 企业微信应用消息通知失败 | `corp_id`/`corp_secret`/`agent_id` 不匹配、服务器 IP 不在可信 IP、接收人不在应用可见范围 | 核对日志中的企业微信 `errcode`/`errmsg`（如 `40014`/`42001` 为 token 问题，服务会自动刷新重试一次）；在管理后台检查应用可见范围与可信 IP |
+| SMTP 邮件通知失败：`smtp auth: 535 ...` | QQ 邮箱使用了登录密码而非授权码、授权码失效或未开启 SMTP 服务 | 在 QQ 邮箱设置中重新生成授权码，确认使用的是 `smtp.qq.com` 与 `username` 为完整邮箱地址 |
+| SMTP 邮件通知失败：`smtp dial` / `connection refused` / `i/o timeout` | 出站 465/587 被防火墙拦截、端口与 `security` 不匹配或 `host` 填错 | 确认服务器可访问 `smtp.qq.com:465`；QQ 邮箱 465 配 `security: ssl`（或 587 配 `starttls`）；核对 `notify.smtp.host` |
+| SMTP 通知日志报 `starttls` 失败 | 对 465 端口使用了 `starttls` 或对 587 端口使用了 `ssl` | 465 使用 `security: ssl`，587 使用 `security: starttls` |
+| 本地模拟 Webhook 无输出或 401 | 启动地址/端口与 `notify.webhook.url` 不一致，或两端 `secret` 不一致 | 确认 `cmd/mock-webhook` 仍在运行且 `-addr`/`-path` 与 URL 对应；核对 `-secret` 与 `notify.webhook.secret` 相同 |
 | 中文/特殊字符日志乱码或换行异常 | 以 `text` 格式输出到控制台或 Windows 终端编码不一致 | 生产使用 `log.format: json` 并交由 journald 收集 |
 
 ## 13. 已知限制与后续
@@ -537,5 +631,6 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/webhooks/jenkins \
 - Worker 并发与队列容量未配置化（`cmd/server` 固定为 1 / 16）。
 - `/readyz` 不检查数据库或外部系统连通性。
 - 迁移无版本跟踪表，依靠 `IF NOT EXISTS` 保证可重放，不支持自动回滚。
-- 发布健康汇总与报告持久化尚待 Phase 4.4；当前 `release_check` / `metrics_check` 的结果仅返回在步骤输出中，可通过 run 的步骤记录查询。
+- 健康报告与结果通知尚未在真实 PostgreSQL / 真实企业微信 / 真实 SMTP 邮箱 / 真实 Webhook 接收端上验证（本机仅通过 `httptest.Server`、本地假 SMTP 服务器与内存实现验证），首次上线请按第 10.3、10.4 节确认。
+- 通知为异步尽力投递，失败只记录日志、不重试、不落发送记录表；支持通用 Webhook、企业微信群机器人、企业微信应用消息与 SMTP 邮件四类渠道，不内置个人微信推送（可使用 PushPlus/Server酱等第三方中转或本地模拟）；`/report` 仅在 run 终态生成一次，不提供重算接口。
 - 服务端、工具与数据库链路尚未在真实 K8s / Prometheus / Jenkins / PostgreSQL 上做端到端验证；首次上线请按第 10 节逐项确认，并参考 [INTEGRATION_TEST.md](INTEGRATION_TEST.md) 使用 `OPSFLOW_INTEGRATION_*` 在真实环境运行可选的集成测试套件。

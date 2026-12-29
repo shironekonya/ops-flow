@@ -3,9 +3,9 @@
 ## 当前进度
 
 - 当前阶段：阶段四 发布验证工作流
-- 当前任务：Phase 4.3 Prometheus 指标验证（已完成）
+- 当前任务：Phase 4.4 健康报告 + Phase 4.5 结果通知（含 SMTP 邮件渠道与本地模拟 Webhook，已完成）
 - 最后完成日期：2026-12-28
-- Git Commit：5a0c31c56d3b8f7b0dfaae1ab364399fe3164d1c
+- Git Commit：67b123094d1abbf1e2340881d904de47607c8182
 
 ## 已完成
 
@@ -171,6 +171,37 @@
 - [x] 扩展 `prometheus.Tool`：新增可选 `prepare` 上下文钩子；`metrics_check` 按「采样等待 + 最坏查询次数 × 单次查询超时 + 15s」派生执行上下文，单次查询仍应用 `timeout_seconds` 覆盖或客户端默认超时
 - [x] 编写测试：单元测试 8 组（健康默认值、阈值与自定义阈值/可用性不足、多次采样尖峰与多数超阈值/偶数中位数、无数据/NaN/混合失败、基线对比 6 个场景、lookback、输入校验 27 用例、API 错误分类），集成测试 2 个（YAML 经 `WorkflowExecutor` 调度含基线/阈值/标签场景、阈值失败 + 无数据结构化结果）；`TestRegisterAllAndToolNames` 与 `TestTemplatesRender` 同步更新，集成夹具 `defaultPromHandler` 增加内存查询分支
 
+### Phase 4.4 健康报告
+
+- [x] 新增数据表 `health_reports`（`migrations/000006_health_reports.up.sql` / `.down.sql`）：`run_id` 主键、`workflow_id`、`result`（CHECK `passed`/`failed`）、`healthy`、`report JSONB`、`created_at`，并建 `workflow_id` 索引
+- [x] 新增模型 `model.HealthReport`（`internal/model/report.go`）与 `repository.HealthReportRepository`（`Save` 按 `run_id` 幂等 upsert、`GetByRunID` 未找到返回 `ErrNotFound`）
+- [x] 新增报告构建 `internal/report/builder.go`：`Build(run, steps, now)` 按 `run.Steps` 定义顺序汇总步骤输出；硬性失败条件 = run 为 FAILED（或 SUCCESS 但含失败步骤）、CANCELLED、任一 `kubernetes.release_check`/`kubernetes.diagnose`/`prometheus.metrics_check` 输出 `healthy:false`（含 `no_data`）、SUCCESS 但无任何健康检查输出（`no_health_checks`）；生成中文 `summary`、带原因码的 `reasons`、Kubernetes/Prometheus 汇总、`failed_steps` 与 `release` 信息
+- [x] 输出解析兼容内存类型与 JSON 往返后的 `[]any`/`float64`；只汇总 `status == SUCCESS` 且输出含 bool `healthy` 的步骤，畸形输出忽略
+- [x] 新增 `report.Service`（`internal/report/service.go`）：实现 `worker.RunObserver` 的 `RunFinished(ctx, runID)`，忽略非终态 run，同步构建并落库（失败仅记日志），再以独立 goroutine 异步调用 `Notifier` 并带 panic 恢复；`Wait()` 供测试与优雅停机等待
+- [x] Worker 扩展：`worker.Config.Observer` + `RunObserver` 接口；成功/失败/取消终态通过独立 10 秒超时 context 回调 Observer；排队 run 被 Cancel 直接回调，执行中 run 由 consumer 在 executor 返回后回调，避免重复与遗漏
+- [x] API 扩展：`GET /api/v1/runs/{id}/report`（未生成 `404`、无 DB/未配置 `503`、非 GET `405`），`WorkflowHandler.WithReports`
+- [x] 编写测试：`internal/report/builder_test.go`（11 个：全通过、发布检查失败、Prometheus 失败与 no_data、诊断失败、run 失败与失败步骤、SUCCESS 含失败步骤、取消、无健康检查、畸形输出忽略、JSON 往返、无 release/nil run）、`service_test.go`（落库+通知、跳过非终态、无 notifier 仍落库、保存失败仍通知、列步骤失败跳过、panic 恢复、构造校验）、`repository/health_report_test.go`、`api/handler/report_test.go`（200/404/500/405/503）、`worker/observer_test.go`（成功/失败/排队取消/运行中取消）、`integration/report_notify_test.go` 端到端
+
+### Phase 4.5 结果通知
+
+- [x] 新增 `internal/notify`：`Service` 实现 `report.Notifier`，按 `notify.enabled` 与 `on_status`（默认 `SUCCESS`+`FAILED`，可选 `CANCELLED`）过滤，按已配置字段启用渠道，逐渠道独立超时顺序发送、失败隔离并记录日志
+- [x] 通用 Webhook 渠道：`POST` JSON 信封 `{event:"workflow.report", sent_at, title, result, summary, report}`；`secret` 非空时加 `X-OpsFlow-Signature: sha256=<HMAC-SHA256 hex>`；要求 2xx，响应体读取限 4 KiB
+- [x] 企业微信群机器人渠道：`POST {"msgtype":"markdown","markdown":{"content":"..."}}`，校验 `errcode == 0`，markdown 按 UTF-8 边界截断至 4000 字节并追加 `...(内容已截断)`
+- [x] 企业微信应用消息渠道：`gettoken` 获取并内存缓存 `access_token`（TTL 为 `expires_in` 减 5 分钟余量，`now` 可注入），`message/send` 发送 markdown（上限 2000 字节，含 `touser`/`toparty`/`totag`/`agentid`）；`errcode` 40014/42001 刷新 token 重试一次（加锁避免并发重复请求），其他错误不重试；错误信息不泄露 `corp_secret`；`WeComBaseURL` 仅供测试覆盖
+- [x] 中文 Markdown 渲染（`internal/notify/render.go`）：标题「OpsFlow 发布验证通过/失败 - <job>」，正文含工作流/Run/状态/结论/耗时、应用/环境/构建、摘要、失败原因、K8s 检查与诊断、Prometheus 指标（失败值/阈值、无数据）、失败步骤与报告详情接口
+- [x] 配置扩展：`config.NotifyConfig` 与 `notify.*` YAML 段、`OPSFLOW_NOTIFY_*` 环境变量（`on_status` 为逗号分隔 CSV），启动校验 URL、状态枚举、超时为正、企业微信应用凭据成套、启用时至少一个渠道；`configs/config.yaml` 与 `config.example.yaml` 同步追加 `notify` 段（YAML `KnownFields` 会拒绝未知字段）
+- [x] `cmd/server` 接线：装配 `notify.Service` 与 `report.Service`，`notify.enabled: true` 时注入 Notifier 并打印 `notifications enabled`；停机时先停 Worker，再在剩余预算内 `reportSvc.Wait()`
+- [x] 编写测试：`render_test.go`（含 UTF-8 截断字节断言、最小通过报告不出现失败段）、`notify_test.go`（过滤、失败继续、超时、构造校验）、`webhook_test.go`（签名/无签名/非 2xx/超时）、`wecom_group_test.go`、`wecom_app_test.go`（token 缓存、过期刷新、42001 重试一次、非 token 错误不重试、gettoken 错误不泄露 secret）、`service_wiring_test.go`（三渠道全链路）与 `config_test.go` 新增默认值/YAML+环境变量覆盖/8 个非法用例
+
+### Phase 4.5 补充：SMTP 邮件渠道与本地模拟 Webhook
+
+- [x] 新增 SMTP 通知渠道（`internal/notify/smtp.go`）：`SMTPChannel` 支持 `ssl`（隐式 TLS，QQ 邮箱 465）、`starttls`（587）与 `none`（本地测试）；端口默认 465，`security` 为空时 465 推断 `ssl`、其他端口推断 `starttls`；`from` 默认取 `username`
+- [x] 邮件格式：UTF-8 纯文本（`Content-Type: text/plain; charset=UTF-8`）、base64 正文（76 列换行）、RFC 2047 Q 编码主题（`OpsFlow 发布验证通过/失败 - <job>`）、正文复用报告 Markdown（上限 64 KiB）；`net/smtp` + `AUTH PLAIN`，发送流程支持 context 取消/截止时间；错误信息不包含授权码/密码
+- [x] 配置扩展：`config.NotifySMTPConfig`（`notify.smtp.host/port/username/password/from/to/security`）与 `OPSFLOW_NOTIFY_SMTP_*` 环境变量（`to` 为逗号分隔 CSV）；校验任一字段出现时 host/username/password/to 齐全、端口 1～65535、邮箱地址合法、security 枚举合法；`configs/config.yaml` 与 `config.example.yaml` 同步追加 `smtp` 段
+- [x] `cmd/server` 接线：把 `notify.smtp.*` 映射到 `notify.SMTPConfig`，`notify.New` 按字段是否配置自动装配渠道
+- [x] 新增本地模拟 Webhook 接收命令 `cmd/mock-webhook`：默认监听 `127.0.0.1:18080`、路径 `/hook`，仅接受 POST，打印时间/方法/路径/签名校验状态与美化后的 JSON 信封；`-secret`（或 `MOCK_WEBHOOK_SECRET`）非空时校验 `X-OpsFlow-Signature`，不匹配返回 401；`-quiet` 只打印摘要行
+- [x] 编写测试：`internal/notify/smtp_test.go` 6 组测试（隐式 TLS 发送与邮件头/主题/正文断言、STARTTLS、明文本地 + `New` 接线、认证失败不泄露密码、构造校验与默认值、拨号/取消 context 错误），内置假 SMTP 服务器覆盖 220/EHLO/STARTTLS/AUTH PLAIN/MAIL/RCPT/DATA/QUIT；`cmd/mock-webhook/main_test.go` 4 个测试（有效签名、无效签名、无 secret、非 POST）；`internal/config/config_test.go` 新增 SMTP 默认值/仅 SMTP 启用测试与 7 个非法用例
+
 ## 进行中
 
 - [ ] 无
@@ -184,7 +215,10 @@
 - [ ] 在真实 Prometheus 实例验证查询（本机无 prometheus、9090 未监听）
 - [ ] 在真实 Jenkins 实例验证 Job/Build 查询（本机无 Jenkins）
 - [ ] 在真实基础设施上运行 `OPSFLOW_INTEGRATION_*` 套件（本机无 K8s / Prometheus / Jenkins）
-- [ ] 在真实 PostgreSQL 上应用 `000005` Migration 并验证 `release_events` 去重
+- [ ] 在真实 PostgreSQL 上应用 `000005`、`000006` Migration 并验证 `release_events` 去重与 `health_reports` upsert
+- [ ] 在真实企业微信群机器人 / 企业微信自建应用 / 外部 Webhook 接收端验证通知投递与签名校验
+- [ ] 在真实 QQ 邮箱验证 SMTP 邮件投递（需用户提供 QQ 邮箱地址与 SMTP 授权码，经环境变量注入）
+- [ ] 个人微信推送（无官方机器人接口，未内置；可经 PushPlus/Server酱等第三方中转或本地模拟验证）
 
 ## 测试结果
 
@@ -215,9 +249,19 @@
   - `internal/integration`：新增 `TestReleaseCheckThroughWorkflow`、`TestReleaseCheckTimesOutThroughWorkflow`
   - `internal/tools/prometheus`：新增 8 组指标验证测试（健康默认值、阈值/自定义阈值、多次采样中位数抗尖峰、无数据/NaN/混合失败、基线对比 6 场景、基线 lookback、输入校验 27 用例、API 错误分类）；`TestRegisterAllAndToolNames` 与 `TestTemplatesRender`（4 模板）同步更新
   - `internal/integration`：新增 `TestMetricsCheckThroughWorkflow`、`TestMetricsCheckFailureThroughWorkflow`
+  - `internal/report`：新增 11 个构建测试与 7 个 Service 测试（落库、通知、失败隔离、panic 恢复、构造校验）
+  - `internal/notify`：新增渲染（截断/UTF-8/最小报告）、过滤与超时、Webhook 签名与错误、企业微信群机器人、企业微信应用 token 缓存/刷新/重试、配置构造校验与三渠道全链路测试
+  - `internal/worker`：新增 4 个 Observer 回调测试（成功、失败、排队取消、运行中取消）
+  - `internal/api/handler`：新增 6 个报告端点测试（200/404/500/405/503 两场景）
+  - `internal/repository`：新增 `health_report_test.go`（非法输入与 nil DB 校验）
+  - `internal/config`：新增 `TestNotifyDefaults`、`TestNotifyYAMLAndEnvironmentOverrides`、`TestNotifyInvalidConfig`（8 个非法用例）
+  - `internal/integration`：新增 `TestWorkerReportAndNotificationEndToEnd`（Worker 执行 → 报告落库 → Webhook 带签名收到信封）
+  - `internal/notify`：新增 `smtp_test.go` 6 组测试（隐式 TLS、STARTTLS、明文本地与 New 接线、认证失败不泄露密码、校验与默认值、拨号/取消 context 错误）
+  - `cmd/mock-webhook`：新增 4 个 HTTP 处理测试（有效签名、无效签名 401、无 secret 摘要输出、非 POST 405）
+  - `internal/config`：新增 SMTP 仅启用默认值测试与 7 个 SMTP 非法配置用例
 - 集成测试：跳过（`OPSFLOW_TEST_DATABASE_DSN` 未设置；未用 Mock 代替真实数据库）
 - 编译结果：通过（`go build ./...`、`go vet ./...`）
-- 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`DELETE /api/v1/workflows` 405
+- 接口冒烟：无 DB 下 `/healthz` 200、`/api/v1/workflows` 503、`GET /api/v1/runs/run-1/report` 503、`POST /api/v1/runs/run-1/report` 405、`POST /api/v1/webhooks/jenkins` 503
 - 优雅关闭：代码已实现；Windows Git Bash 下发送 SIGTERM/SIGINT 未能触发 Go 信号处理，未在本机确认
 
 ## 技术问题
@@ -237,7 +281,16 @@
 - Phase 4.2 发布检查为请求内无状态轮询，使用 fake clientset 与短间隔（10～20ms）验证；本机无真实 K3s 集群，未做真实滚动发布期间的轮询验证。
 - `kubernetes.release_check` 的等待超时返回结构化失败（`healthy:false`）而非工具错误，避免 executor 重试把等待时间翻倍，也便于 Phase 4.4 汇总诊断；仅当工作流 step `timeout` 更短时才以超时错误结束。
 - Phase 4.3 指标验证使用 `httptest.Server` 验证多次采样、基线时间查询与无数据场景，未在真实 Prometheus 实例验证；`metrics_check` 阈值/基线均为确定性规则（中位数聚合、无量纲百分比容忍度），无指标数据计入 `no_data` 并判 `healthy:false`，基线为 0 或无数据时不参与相对判定；结果不持久化，交由 Phase 4.4 汇总。
+- Phase 4.4 报告落库与查询依赖 `health_reports` 表（`000006` Migration）；本机无真实 PostgreSQL，Repository 的 `ON CONFLICT (run_id) DO UPDATE` 与报告端点仅用内存实现验证，未验证真实迁移与表结构。
+- 报告异步通知通过独立 goroutine 发送，未引入消息队列；通知失败只记日志、不重试、不持久化发送记录，属尽力投递；`report.Service.Wait()` 在优雅停机时只使用剩余停机预算，超时未发完的通知会丢弃。
+- 个人微信没有官方机器人接口，未内置个人微信渠道；个人邮箱通过 SMTP 渠道（QQ 邮箱需授权码）、邮件真实投递未在本机验证，本机用假 SMTP 服务器验证协议与邮件格式。
+- Phase 4.5 企业微信渠道仅用 `httptest.Server` 模拟 `gettoken` / `message/send` / 群机器人接口验证，未对真实企业微信测试；`corp_secret` 不会出现在错误信息或日志中。
+- SMTP 渠道不引入第三方邮件库，使用标准库 `net/smtp` + `crypto/tls`；`security: none` 仅用于本地假 SMTP 测试，生产使用 `ssl`（465）或 `starttls`（587）；认证失败错误只包含 SMTP 服务器响应，不包含授权码。
+- `cmd/mock-webhook` 仅用于本地调试：只接受 POST、请求体上限 4 MiB、校验可选 `X-OpsFlow-Signature`，无鉴权与 TLS，不应暴露到生产网络。
+- `Worker.Cancel` 对排队中的 run 直接回调 Observer，而执行中的 run 由 consumer 在 executor 返回后回调，二者通过「是否已被 consumer 接管」互斥，避免重复生成报告；该并发边界依赖锁保护，未运行 `go test -race`（本机无 gcc）。
 
 ## 下一步
 
-- Phase 4.4：健康结果判断（定义健康检查结果模型，汇总 Kubernetes / Prometheus 检查结果，设定硬性失败条件，实现成功/失败判定，生成结构化诊断报告，持久化检查结果）。
+- 在具备 PostgreSQL 的环境应用 `000001`～`000006` 迁移，按 [DEPLOYMENT.md](DEPLOYMENT.md) 第 10 节完成端到端验收（含报告查询与通知渠道）。
+- 使用本地模拟 Webhook（`go run ./cmd/mock-webhook -secret ...`）与 QQ 邮箱 SMTP 完成一次真实的报告通知验证：配置 `OPSFLOW_NOTIFY_*` 与 `OPSFLOW_NOTIFY_SMTP_*` 后触发一条工作流，确认模拟接收端签名校验通过、QQ 邮箱收到报告邮件。
+- 可选增强（需用户确认后再做）：通知失败重试与发送记录表、历史报告/重算接口、PushPlus / Server酱等个人微信中转渠道。

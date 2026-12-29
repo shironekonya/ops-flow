@@ -43,3 +43,28 @@ release:
   workflow_id: ""
   job_workflows: {}
   trigger_on_status: SUCCESS
+
+notify:
+  enabled: false
+  on_status: ["SUCCESS", "FAILED"]
+  timeout_seconds: 10
+  webhook:
+    url: ""
+    secret: ""
+  wecom:
+    group_webhook_url: ""
+    app:
+      corp_id: ""
+      corp_secret: ""
+      agent_id: 0
+      to_user: "@all"
+      to_party: ""
+      to_tag: ""
+  smtp:
+    host: ""
+    port: 0
+    username: ""
+    password: ""
+    from: ""
+    to: []
+    security: ""

@@ -132,3 +132,20 @@
 | created_at | TIMESTAMPTZ | NOT NULL |
 
 `Claim` 使用 `INSERT ... ON CONFLICT DO NOTHING` 原子占位；若同一构建重复到达，返回 `repository.ErrDuplicateEvent`。触发失败时 `Delete` 回滚占位以允许重试。
+
+### health_reports
+
+由 `000006_health_reports.up.sql` 创建，每个 run 至多一份健康报告（Phase 4.4），由 `report.Service` 在 run 进入终态后写入。
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| run_id | TEXT | PRIMARY KEY, REFERENCES workflow_runs(id) ON DELETE CASCADE |
+| workflow_id | TEXT | NOT NULL |
+| result | TEXT | NOT NULL, CHECK (result IN ('passed', 'failed')) |
+| healthy | BOOLEAN | NOT NULL |
+| report | JSONB | NOT NULL（完整 `report.Report` 结构，含原因、K8s/Prometheus 汇总与失败步骤） |
+| created_at | TIMESTAMPTZ | NOT NULL |
+
+- 索引 `idx_health_reports_workflow_id` 支持按工作流查询报告。
+- `Save` 使用 `INSERT ... ON CONFLICT (run_id) DO UPDATE` 幂等覆盖；`GetByRunID` 未找到返回 `repository.ErrNotFound`。
+- run 被删除时报告随之级联删除。
