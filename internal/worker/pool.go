@@ -141,6 +141,7 @@ func (p *Pool) run(id string) {
 		Status:     task.StatusSuccess,
 		ExitCode:   out.ExitCode,
 		Log:        out.Log,
+		Result:     out.Data,
 		FinishedAt: finishedAt,
 	}
 	if out.Error != "" {

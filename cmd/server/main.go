@@ -4,16 +4,23 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"ops-platform/internal/api"
 	"ops-platform/internal/config"
 	"ops-platform/internal/executor"
+	"ops-platform/internal/jenkinsclient"
+	"ops-platform/internal/k8sclient"
+	"ops-platform/internal/promclient"
+	"ops-platform/internal/release"
 	"ops-platform/internal/store"
 	"ops-platform/internal/worker"
 )
@@ -54,6 +61,9 @@ func run() error {
 	if err := registry.Register(executor.NewInspect(executor.BuiltinTools(), cfg.TaskTimeout, cfg.MaxLogBytes)); err != nil {
 		return err
 	}
+	if err := registerRemoteHandlers(registry, cfg); err != nil {
+		return err
+	}
 
 	pool, err := worker.New(st, registry, cfg.Workers, cfg.QueueSize, logger)
 	if err != nil {
@@ -61,9 +71,14 @@ func run() error {
 	}
 	pool.Start()
 
+	releases, err := release.NewService(st, pool, registry, cfg.ReleasePoll, cfg.TaskTimeout+2*time.Minute, logger)
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(st, pool, registry, logger).Handler(), // pool 用于处理任务，registry 用于注册任务类型，logger 用于日志记录
+		Handler:           api.New(st, pool, registry, releases, logger).Handler(), // pool 用于处理任务，registry 用于注册任务类型，logger 用于日志记录
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -114,4 +129,69 @@ func run() error {
 	}
 	logger.Info("shutdown complete")
 	return nil
+}
+
+// registerRemoteHandlers 按配置注册 Jenkins / Kubernetes / Prometheus handler。
+// 未配置的外部系统不注册 handler，对应请求会得到 400，而不是跑到一半才失败。
+func registerRemoteHandlers(registry *executor.Registry, cfg config.Config) error {
+	if cfg.JenkinsURL != "" {
+		client, err := jenkinsclient.New(jenkinsclient.Config{
+			BaseURL:  cfg.JenkinsURL,
+			User:     cfg.JenkinsUser,
+			APIToken: cfg.JenkinsToken,
+			Timeout:  30 * time.Second,
+		})
+		if err != nil {
+			return fmt.Errorf("create jenkins client: %w", err)
+		}
+		if err := registry.Register(executor.JenkinsBuild{Client: client, Poll: 2 * time.Second, Timeout: cfg.TaskTimeout}); err != nil {
+			return err
+		}
+	}
+
+	if cfg.PrometheusURL != "" {
+		client, err := promclient.New(promclient.Config{
+			BaseURL:     cfg.PrometheusURL,
+			Timeout:     15 * time.Second,
+			Username:    cfg.PrometheusUser,
+			Password:    cfg.PrometheusPassword,
+			BearerToken: cfg.PrometheusToken,
+		})
+		if err != nil {
+			return fmt.Errorf("create prometheus client: %w", err)
+		}
+		if err := registry.Register(executor.PrometheusVerify{Client: client, Timeout: time.Minute}); err != nil {
+			return err
+		}
+	}
+
+	if path := kubeconfigPath(cfg.Kubeconfig); path != "" || os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+		client, err := k8sclient.New(path, cfg.KubeContext)
+		if err != nil {
+			return fmt.Errorf("create kubernetes client: %w", err)
+		}
+		if err := registry.Register(executor.K8sDeploy{Client: client, Poll: 2 * time.Second, Timeout: cfg.TaskTimeout}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// kubeconfigPath 依次尝试显式配置、KUBECONFIG、~/.kube/config。
+func kubeconfigPath(configured string) string {
+	if strings.TrimSpace(configured) != "" {
+		return configured
+	}
+	if env := os.Getenv("KUBECONFIG"); env != "" {
+		return env
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	path := filepath.Join(home, ".kube", "config")
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	return path
 }

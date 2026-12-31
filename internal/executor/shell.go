@@ -30,7 +30,7 @@ func (s Shell) Execute(ctx context.Context, t *task.Task) Outcome {
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(runCtx, t.Command, t.Args...)
+	cmd := exec.CommandContext(runCtx, t.Command, t.Args...) //exec是go标准库提供的命令执行工具
 	// 超时只杀直接子进程；WaitDelay 保证孙进程占着管道时 Wait 也能及时返回。
 	cmd.WaitDelay = time.Second
 	out := newLimitedBuffer(s.maxLogBytes())

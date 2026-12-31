@@ -14,6 +14,8 @@ import (
 type Outcome struct {
 	ExitCode int
 	Log      string
+	// Data 是结构化结果，会落库到任务 result，供编排/回滚使用。
+	Data map[string]string
 	// Error 非空表示任务失败，worker 会把它写入任务状态。
 	Error string
 }

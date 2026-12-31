@@ -28,10 +28,17 @@ PostgreSQL：status、started_at、finished_at、exit_code、log
 
 ```text
 ops-platform/
-├── cmd/server/main.go              # 组装：配置 → Store → Executor → Worker Pool → HTTP → 优雅退出
+├── cmd/
+│   ├── server/main.go              # 组装：配置 → Store → Executor → Worker Pool → HTTP → 优雅退出
+│   ├── jenkins-check/main.go       # 触发 Jenkins job 并轮询到最终结果
+│   ├── k8s-check/main.go           # 改 Deployment 镜像并等 Ready
+│   └── prom-check/main.go          # 执行一次 PromQL 即时查询
 ├── internal/
 │   ├── config/                     # 环境变量配置
 │   ├── task/task.go                # Task 模型、状态枚举、ID 生成、创建校验
+│   ├── jenkinsclient/              # Jenkins 远程 API 客户端（触发/队列/构建状态）
+│   ├── k8sclient/                  # Kubernetes 客户端（改镜像 + 等 rollout）
+│   ├── promclient/                 # Prometheus HTTP API 客户端（即时查询）
 │   ├── store/
 │   │   ├── store.go                # Store 接口与 Filter / Finish
 │   │   ├── postgres.go             # PostgreSQL 实现（pgx v5）
@@ -42,9 +49,13 @@ ops-platform/
 │   │   ├── registry.go             # map[type]Handler 注册表
 │   │   ├── shell.go                # 外部命令执行（合并 stdout/stderr、超时、日志截断）
 │   │   ├── inspect.go              # go_inspect 同进程巡检工具（内置 runtime_info）
+│   │   ├── jenkins_build.go        # jenkins_build：触发 job + 等结果
+│   │   ├── k8s_deploy.go           # k8s_deploy：改镜像 + 等 Ready，回传 previous_image
+│   │   ├── prometheus_verify.go    # prometheus_verify：查指标 + 阈值判定
 │   │   └── output.go               # 日志限长缓冲
+│   ├── release/                    # 发布编排：顺序子任务、失败中止、自动回滚
 │   ├── worker/pool.go              # 固定 N 个 goroutine + 带缓冲 channel
-│   └── api/server.go               # REST 接口
+│   └── api/server.go               # REST 接口（tasks / releases）
 └── README.md
 ```
 
@@ -76,6 +87,9 @@ type Task struct {
 | POST | `/api/v1/tasks` | 创建任务，返回 `202 {"id":"task-...","status":"pending"}` |
 | GET | `/api/v1/tasks/{id}` | 查询单个任务，不存在返回 404 |
 | GET | `/api/v1/tasks?status=&limit=` | 列表，默认 `limit=20`，上限 200 |
+| POST | `/api/v1/releases` | 创建发布编排，返回 `202 {"id":"rel-...","status":"pending"}` |
+| GET | `/api/v1/releases?status=&limit=` | 发布列表，默认 `limit=20`，上限 200，按 `created_at` 倒序 |
+| GET | `/api/v1/releases/{id}` | 查询发布及其子任务（含回滚任务） |
 
 创建请求体：
 
@@ -95,11 +109,65 @@ curl -s -X POST localhost:8080/api/v1/tasks \
 curl -s localhost:8080/api/v1/tasks/task-xxxxxxxxxxxxxxxx
 ```
 
+## 发布编排（releases）
+
+`POST /api/v1/releases` 按顺序把每一步变成普通子任务塞进同一个 worker 队列，**前一步 `success` 才会创建下一步**；任一步失败立即中止并进入回滚。
+
+```bash
+curl -s -X POST localhost:8080/api/v1/releases -H 'Content-Type: application/json' -d '{
+  "name": "deploy demo-app",
+  "steps": [
+    {"type": "jenkins_build", "command": "构建任务", "params": {"param.BRANCH": "main"}},
+    {"type": "k8s_deploy", "params": {"namespace": "default", "deployment": "demo-app", "image": "nginx:1.26-alpine", "timeout": "3m"}},
+    {"type": "prometheus_verify", "params": {"query": "up", "operator": ">=", "threshold": "1"}}
+  ]
+}'
+curl -s localhost:8080/api/v1/releases?limit=5 | jq .
+curl -s localhost:8080/api/v1/releases/rel-xxxxxxxxxxxxxxxx | jq .
+```
+
+状态机：`pending → running → success`，失败时 `running → rolling_back → rolled_back | rollback_failed`，无可回滚步骤时停在 `failed`。
+
+回滚策略：
+
+1. 请求里显式给了 `rollback`，就按给定顺序执行；
+2. 否则自动回滚——把所有已成功的 `k8s_deploy` 步骤按逆序重放，镜像取该步骤 handler 回传的 `result.previous_image`，命名空间/Deployment/容器沿用原步骤参数。
+
+子任务通过 `tasks.release_id / release_kind(step|rollback) / release_position` 与发布关联，`GET /api/v1/releases/{id}` 会连带返回它们的 `status / exit_code / error / result / log`。
+
 ## 执行器
 
 - `shell`：`exec.CommandContext` 直接执行 `command` + `args`，不经过 shell 解析；stdout/stderr 合并成 `log`；超过 `OPS_TASK_MAX_LOG_BYTES`（默认 64 KiB）截断并附截断提示；超时后 `exit_code=-1`，`error` 说明超时。
 - `go_inspect`：同进程巡检工具，`command` 即工具名，当前内置 `runtime_info`（Go 版本、goroutine 数、堆内存、GC 次数）。新增工具只需在 `executor.BuiltinTools()` 注册。
-- 两种执行器共用一个超时（`OPS_TASK_TIMEOUT`，默认 5m），可按需在各 handler 上单独收窄。
+- `jenkins_build`：参数 `job`（缺省取 `command`）、`param.<NAME>` 作为构建参数、`timeout`、`poll`；结果写入 `result.job/build_number/result`，非 `SUCCESS` 即判失败。仅当配置了 `OPS_TASK_JENKINS_URL` 时注册。
+- `k8s_deploy`：参数 `namespace`、`deployment`、`image`（必填）、`container`、`timeout`、`poll`；先记录当前镜像再滚动更新并等 Ready，`result.previous_image` 供回滚使用。仅当有 kubeconfig 或 in-cluster 配置时注册。
+- `prometheus_verify`：参数 `query`（缺省取 `command`）、`operator`（`>= > <= < == !=`，默认 `>=`）、`threshold`（默认 1）、`timeout`；所有样本都满足才算成功，空结果视为失败。仅当配置了 `OPS_TASK_PROM_URL` 时注册。
+- 前两种执行器共用一个超时（`OPS_TASK_TIMEOUT`，默认 5m），可按需在各 handler 或任务 `params.timeout` 上单独收窄。
+
+## 三个客户端自检工具
+
+三个客户端各自独立、互不依赖，都可以单独跑通；任一不可用时其余仍能工作。
+
+```bash
+# Jenkins：触发 → 队列 → 构建号 → 结果
+JENKINS_URL=http://jenkins.example.com:8080 JENKINS_USER=ops JENKINS_TOKEN=xxx \
+  go run ./cmd/jenkins-check -job folder/deploy-job -param BRANCH=main -timeout 10m
+
+# Kubernetes：改镜像 → 等 Ready →（可选）回滚
+go run ./cmd/k8s-check -namespace ops-verify -deployment demo-app \
+  -image nginx:1.26-alpine -timeout 3m -poll 2s -restore
+
+# Prometheus：即时查询
+PROM_URL=http://127.0.0.1:9090 go run ./cmd/prom-check -query 'count(up)'
+```
+
+| 客户端 | 能力 | 关键点 |
+| --- | --- | --- |
+| `internal/jenkinsclient` | `GetJob` / `TriggerBuild` / `WaitForBuild` / `WaitFinish` / `TriggerAndWait` | 支持 `folder/job` 路径与非 ASCII job 名、CSRF crumb、302 队列地址（绝对/相对）、基础认证；自动识别参数化 job 并改走 `buildWithParameters`（否则 Jenkins 返回 `400 Nothing is submitted`） |
+| `internal/k8sclient` | `SetImage` / `WaitReady` / `ContainerImage` | 走 kubeconfig 或 in-cluster；单容器可省 `-container`；镜像未变时不触发无意义滚动更新；Ready 判定含 `observedGeneration >= generation` |
+| `internal/promclient` | `InstantQuery` | `vector`/`matrix`/`scalar` 归一化为样本；支持 Basic / Bearer 认证 |
+
+本地集群验证结果：`prom-check` 查到 20 个 `up` target；`k8s-check` 在临时命名空间把 `nginx:1.25-alpine → 1.26-alpine` 滚动完成（`desired=2 updated=2 available=2`）并回滚验证后已删除该命名空间；`jenkins-check` 对本地 Jenkins 的 `ci-cd test` 跑通 触发 → 队列 228 → 构建 #1 → `FAILURE`（该 job 无 script），非 SUCCESS 时工具退出码为 1。
 
 ## 配置
 
@@ -112,6 +180,12 @@ curl -s localhost:8080/api/v1/tasks/task-xxxxxxxxxxxxxxxx
 | `OPS_TASK_TIMEOUT` | `5m` | 单个任务执行超时 |
 | `OPS_TASK_MAX_LOG_BYTES` | `65536` | 单条任务日志上限 |
 | `OPS_TASK_SHUTDOWN_TIMEOUT` | `30s` | 优雅退出总时长 |
+| `OPS_TASK_RELEASE_POLL` | `1s` | 发布编排轮询子任务状态的间隔 |
+| `OPS_TASK_JENKINS_URL` | 空 | Jenkins 地址；留空则不注册 `jenkins_build` |
+| `OPS_TASK_JENKINS_USER` / `OPS_TASK_JENKINS_TOKEN` | 空 | Jenkins 账号与 API Token |
+| `OPS_TASK_PROM_URL` | 空 | Prometheus 地址；留空则不注册 `prometheus_verify` |
+| `OPS_TASK_PROM_USER` / `OPS_TASK_PROM_PASSWORD` / `OPS_TASK_PROM_TOKEN` | 空 | Prometheus Basic / Bearer 认证 |
+| `OPS_TASK_KUBECONFIG` / `OPS_TASK_KUBE_CONTEXT` | 空 | kubeconfig 路径与 context；留空依次尝试 `KUBECONFIG`、`~/.kube/config`、in-cluster |
 
 ## 运行
 
@@ -140,6 +214,10 @@ OPS_TASK_DSN='postgres://user:pass@localhost:5432/ops?sslmode=disable' go test -
 2. 轮询 `GET` 能看到 `pending → running → success` 的变化。
 3. 故意提交会失败的命令，状态变 `failed`，`exit_code` 非零、日志里有 stderr。
 4. 连续提交 50 个任务，并发数不超过 worker 数，且全部有最终状态（`GET /api/v1/tasks?limit=50`）。
+5. 发布链路（真实环境跑过）：
+   - 成功：`k8s_deploy`（nginx 1.25→1.26）+ `prometheus_verify`（`up >= 1`）→ `success`；
+   - 失败自动回滚：`k8s_deploy`（1.26→1.25）+ `prometheus_verify`（`vector(0) >= 1`）→ 第 2 步失败 → 自动生成 `rollback` 任务把镜像改回 `nginx:1.26-alpine` → `rolled_back`；
+   - 失败中止：`jenkins_build`（`ci-cd test`）构建 `FAILURE` → 发布 `failed`，后续步骤不再创建。
 
 ## V1 刻意不做
 

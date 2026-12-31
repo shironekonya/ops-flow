@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -49,23 +50,45 @@ var cleanup struct {
 // deleteTasks schedules removal of the rows a test created so repeated runs stay independent.
 func deleteTasks(t *testing.T, ids ...string) {
 	t.Helper()
-	v := dsn(t)
 	t.Cleanup(func() {
-		cleanup.once.Do(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cleanup.pool, cleanup.err = pgxpool.New(ctx, v)
-		})
-		if cleanup.err != nil {
-			t.Logf("cleanup pool unavailable: %v", cleanup.err)
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cleanup.pool.Exec(ctx, `DELETE FROM tasks WHERE id = ANY($1)`, ids); err != nil {
-			t.Logf("cleanup failed: %v", err)
-		}
+		execCleanup(t, `DELETE FROM tasks WHERE id = ANY($1)`, ids)
 	})
+}
+
+// deleteReleases schedules removal of the releases a test created.
+func deleteReleases(t *testing.T, ids ...string) {
+	t.Helper()
+	t.Cleanup(func() {
+		execCleanup(t, `DELETE FROM releases WHERE id = ANY($1)`, ids)
+	})
+}
+
+func cleanupPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	v := dsn(t)
+	cleanup.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cleanup.pool, cleanup.err = pgxpool.New(ctx, v)
+	})
+	if cleanup.err != nil {
+		t.Logf("cleanup pool unavailable: %v", cleanup.err)
+		return nil
+	}
+	return cleanup.pool
+}
+
+func execCleanup(t *testing.T, query string, args ...any) {
+	t.Helper()
+	pool := cleanupPool(t)
+	if pool == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := pool.Exec(ctx, query, args...); err != nil {
+		t.Logf("cleanup failed: %v", err)
+	}
 }
 
 func newTask(t *testing.T, at time.Time) *task.Task {
@@ -234,6 +257,147 @@ func TestFailPendingTask(t *testing.T) {
 	}
 	if err := st.Fail(ctx, tk.ID, "again", time.Now().UTC()); !errors.Is(err, store.ErrNotClaimed) {
 		t.Fatalf("second fail err = %v, want ErrNotClaimed", err)
+	}
+}
+
+func TestReleasePersistenceAndChildTasks(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+
+	relID := fmt.Sprintf("rel-test-%d", time.Now().UnixNano())
+	record := store.ReleaseRecord{
+		ID:        relID,
+		Name:      "demo release",
+		Status:    "pending",
+		Steps:     []byte(`[{"type":"shell","command":"echo"}]`),
+		Rollback:  []byte(`[]`),
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.CreateRelease(ctx, record); err != nil {
+		t.Fatalf("create release: %v", err)
+	}
+	deleteReleases(t, relID)
+
+	got, err := st.GetRelease(ctx, relID)
+	if err != nil {
+		t.Fatalf("get release: %v", err)
+	}
+	if got.Status != "pending" || got.Name != "demo release" || len(got.Steps) == 0 {
+		t.Fatalf("unexpected release: %+v", got)
+	}
+
+	startedAt := time.Now().UTC()
+	if err := st.UpdateRelease(ctx, store.ReleaseUpdate{ID: relID, Status: "running", StartedAt: &startedAt}); err != nil {
+		t.Fatalf("update release: %v", err)
+	}
+	got, err = st.GetRelease(ctx, relID)
+	if err != nil {
+		t.Fatalf("get release after update: %v", err)
+	}
+	if got.Status != "running" || got.StartedAt == nil {
+		t.Fatalf("release not updated: %+v", got)
+	}
+
+	if _, err := st.GetRelease(ctx, "rel-missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+
+	child := newTask(t, time.Now())
+	child.Type = "k8s_deploy"
+	child.Command = ""
+	child.Params = map[string]string{"namespace": "ns", "deployment": "app", "image": "nginx:1.26"}
+	child.ReleaseID = relID
+	child.ReleaseKind = "step"
+	child.ReleasePosition = 0
+	if err := st.Create(ctx, child); err != nil {
+		t.Fatalf("create child task: %v", err)
+	}
+	deleteTasks(t, child.ID)
+
+	claimed, ok, err := st.Claim(ctx, child.ID, time.Now().UTC())
+	if err != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	if claimed.Params["image"] != "nginx:1.26" || claimed.ReleaseID != relID || claimed.ReleaseKind != "step" {
+		t.Fatalf("task linkage lost: %+v", claimed)
+	}
+
+	finish := store.Finish{
+		ID:         child.ID,
+		Status:     task.StatusSuccess,
+		Result:     map[string]string{"previous_image": "nginx:1.25"},
+		FinishedAt: time.Now().UTC(),
+	}
+	if err := st.Finish(ctx, finish); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+
+	children, err := st.ListReleaseTasks(ctx, relID)
+	if err != nil {
+		t.Fatalf("list release tasks: %v", err)
+	}
+	if len(children) != 1 {
+		t.Fatalf("children = %d, want 1", len(children))
+	}
+	if children[0].Result["previous_image"] != "nginx:1.25" {
+		t.Fatalf("result not persisted: %+v", children[0].Result)
+	}
+	if children[0].ReleasePosition != 0 || children[0].ReleaseKind != "step" {
+		t.Fatalf("child linkage lost: %+v", children[0])
+	}
+}
+
+func TestListReleasesOrderAndFilter(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+
+	suffix := time.Now().UnixNano()
+	olderID := fmt.Sprintf("rel-list-old-%d", suffix)
+	newerID := fmt.Sprintf("rel-list-new-%d", suffix)
+	base := time.Now().UTC()
+	seeds := []store.ReleaseRecord{
+		{ID: olderID, Name: "older", Status: "success", Steps: []byte(`[]`), Rollback: []byte(`[]`), CreatedAt: base.Add(-2 * time.Second)},
+		{ID: newerID, Name: "newer", Status: "failed", Steps: []byte(`[]`), Rollback: []byte(`[]`), CreatedAt: base},
+	}
+	for _, seed := range seeds {
+		if err := st.CreateRelease(ctx, seed); err != nil {
+			t.Fatalf("create release: %v", err)
+		}
+	}
+	deleteReleases(t, olderID, newerID)
+
+	all, err := st.ListReleases(ctx, store.ReleaseFilter{Limit: 200})
+	if err != nil {
+		t.Fatalf("list releases: %v", err)
+	}
+	position := make(map[string]int, len(all))
+	for i, r := range all {
+		position[r.ID] = i
+	}
+	newerAt, okNewer := position[newerID]
+	olderAt, okOlder := position[olderID]
+	if !okNewer || !okOlder {
+		t.Fatalf("seeded releases missing from list: newer=%v older=%v", okNewer, okOlder)
+	}
+	if newerAt > olderAt {
+		t.Fatalf("releases must be newest first: newer@%d older@%d", newerAt, olderAt)
+	}
+
+	successOnly, err := st.ListReleases(ctx, store.ReleaseFilter{Status: "success", Limit: 200})
+	if err != nil {
+		t.Fatalf("list releases by status: %v", err)
+	}
+	found := false
+	for _, r := range successOnly {
+		if r.Status != "success" {
+			t.Fatalf("status filter returned %q", r.Status)
+		}
+		if r.ID == olderID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("successful seed not returned by the status filter")
 	}
 }
 

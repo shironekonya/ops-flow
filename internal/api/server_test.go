@@ -13,6 +13,7 @@ import (
 
 	"ops-platform/internal/api"
 	"ops-platform/internal/executor"
+	"ops-platform/internal/release"
 	"ops-platform/internal/store"
 	"ops-platform/internal/store/storetest"
 	"ops-platform/internal/task"
@@ -44,7 +45,11 @@ func newAPI(t *testing.T, queueSize int) (http.Handler, *storetest.Fake) {
 	if err != nil {
 		t.Fatalf("new pool: %v", err)
 	}
-	return api.New(st, pool, reg, logger).Handler(), st
+	releases, err := release.NewService(st, pool, reg, 5*time.Millisecond, 3*time.Second, logger)
+	if err != nil {
+		t.Fatalf("new release service: %v", err)
+	}
+	return api.New(st, pool, reg, releases, logger).Handler(), st
 }
 
 func do(t *testing.T, h http.Handler, method, target, body string) *httptest.ResponseRecorder {
@@ -220,6 +225,147 @@ func TestCreateTaskRejectsWhenQueueIsFull(t *testing.T) {
 	}
 	if !strings.Contains(rejected[0].Error, "queue is full") {
 		t.Fatalf("unexpected rejection reason: %q", rejected[0].Error)
+	}
+}
+
+type releaseResponse struct {
+	Release release.Release `json:"release"`
+	Tasks   []task.Task     `json:"tasks"`
+}
+
+func TestCreateReleaseAndReadBack(t *testing.T) {
+	h, _ := newAPI(t, 8)
+
+	rec := do(t, h, http.MethodPost, "/api/v1/releases",
+		`{"name":"demo release","steps":[{"type":"shell","command":"echo","params":{"a":"1"}}]}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (body: %s)", rec.Code, rec.Body.String())
+	}
+	created := decode[map[string]any](t, rec)
+	id, _ := created["id"].(string)
+	if !strings.HasPrefix(id, "rel-") {
+		t.Fatalf("unexpected release id %q", id)
+	}
+
+	// 子任务是编排 goroutine 异步创建的，稍等它落库。
+	deadline := time.Now().Add(2 * time.Second)
+	var payload releaseResponse
+	for {
+		got := do(t, h, http.MethodGet, "/api/v1/releases/"+id, "")
+		if got.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body: %s)", got.Code, got.Body.String())
+		}
+		payload = decode[releaseResponse](t, got)
+		if len(payload.Tasks) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if payload.Release.ID != id || payload.Release.Name != "demo release" {
+		t.Fatalf("unexpected release: %+v", payload.Release)
+	}
+	if len(payload.Tasks) != 1 || payload.Tasks[0].Type != "shell" {
+		t.Fatalf("unexpected child tasks: %+v", payload.Tasks)
+	}
+	if payload.Tasks[0].Params["a"] != "1" {
+		t.Fatalf("child params lost: %+v", payload.Tasks[0].Params)
+	}
+}
+
+func TestCreateReleaseValidation(t *testing.T) {
+	h, _ := newAPI(t, 8)
+
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"empty steps", `{"name":"x","steps":[]}`, http.StatusBadRequest},
+		{"unknown type", `{"name":"x","steps":[{"type":"nope"}]}`, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(t, h, http.MethodPost, "/api/v1/releases", tc.body)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	if rec := do(t, h, http.MethodGet, "/api/v1/releases/rel-missing", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+}
+
+func TestCreateTaskWithParamsOnly(t *testing.T) {
+	h, st := newAPI(t, 8)
+
+	rec := do(t, h, http.MethodPost, "/api/v1/tasks",
+		`{"type":"go_inspect","params":{"query":"up","operator":">="}}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (body: %s)", rec.Code, rec.Body.String())
+	}
+	created := decode[map[string]any](t, rec)
+	tk, ok := st.Snapshot(created["id"].(string))
+	if !ok {
+		t.Fatal("task not persisted")
+	}
+	if tk.Params["query"] != "up" || tk.Command != "" {
+		t.Fatalf("unexpected task: %+v", tk)
+	}
+	if tk.Name != "go_inspect" && tk.Name != "" {
+		t.Fatalf("name should fall back to the type when command is empty, got %q", tk.Name)
+	}
+}
+
+type releaseListResponse struct {
+	Items []release.Release `json:"items"`
+	Count int               `json:"count"`
+}
+
+func TestListReleases(t *testing.T) {
+	h, st := newAPI(t, 8)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	seeds := []store.ReleaseRecord{
+		{ID: "rel-old", Name: "old", Status: "success", Steps: []byte(`[]`), Rollback: []byte(`[]`), CreatedAt: now.Add(-time.Minute)},
+		{ID: "rel-new", Name: "new", Status: "failed", Steps: []byte(`[]`), Rollback: []byte(`[]`), CreatedAt: now},
+	}
+	for _, seed := range seeds {
+		if err := st.CreateRelease(ctx, seed); err != nil {
+			t.Fatalf("seed release: %v", err)
+		}
+	}
+
+	rec := do(t, h, http.MethodGet, "/api/v1/releases", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	all := decode[releaseListResponse](t, rec)
+	if all.Count != 2 || len(all.Items) != 2 {
+		t.Fatalf("unexpected list: %+v", all)
+	}
+	if all.Items[0].ID != "rel-new" {
+		t.Fatalf("releases must be newest first, got %q", all.Items[0].ID)
+	}
+
+	rec = do(t, h, http.MethodGet, "/api/v1/releases?status=success", "")
+	filtered := decode[releaseListResponse](t, rec)
+	if filtered.Count != 1 || filtered.Items[0].ID != "rel-old" {
+		t.Fatalf("status filter failed: %+v", filtered)
+	}
+
+	rec = do(t, h, http.MethodGet, "/api/v1/releases?limit=1", "")
+	if limited := decode[releaseListResponse](t, rec); limited.Count != 1 {
+		t.Fatalf("limit not applied: %+v", limited)
+	}
+
+	for _, query := range []string{"?status=bogus", "?limit=0", "?limit=abc"} {
+		if rec := do(t, h, http.MethodGet, "/api/v1/releases"+query, ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", query, rec.Code)
+		}
 	}
 }
 

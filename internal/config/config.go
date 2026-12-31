@@ -21,18 +21,45 @@ type Config struct {
 	TaskTimeout     time.Duration
 	MaxLogBytes     int
 	ShutdownTimeout time.Duration
+	ReleasePoll     time.Duration
+
+	// 外部系统接入，留空表示不注册对应的 Task Handler。
+	JenkinsURL   string
+	JenkinsUser  string
+	JenkinsToken string
+
+	PrometheusURL      string
+	PrometheusUser     string
+	PrometheusPassword string
+	PrometheusToken    string
+
+	Kubeconfig  string
+	KubeContext string
 }
 
 // Load reads the configuration from the environment, applying defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		Addr:            envString("OPS_TASK_ADDR", ":8090"),
-		DSN:             envString("OPS_TASK_DSN", "postgres://postgres:123456@127.0.0.1:5432/testdb?sslmode=disable"),
+		Addr:            envString("OPS_TASK_ADDR", ":8080"),
+		DSN:             envString("OPS_TASK_DSN", ""),
 		Workers:         4,
 		QueueSize:       256,
 		TaskTimeout:     5 * time.Minute,
 		MaxLogBytes:     executor.DefaultMaxLogBytes,
 		ShutdownTimeout: 30 * time.Second,
+		ReleasePoll:     time.Second,
+
+		JenkinsURL:   envString("OPS_TASK_JENKINS_URL", ""),
+		JenkinsUser:  envString("OPS_TASK_JENKINS_USER", ""),
+		JenkinsToken: envString("OPS_TASK_JENKINS_TOKEN", ""),
+
+		PrometheusURL:      envString("OPS_TASK_PROM_URL", ""),
+		PrometheusUser:     envString("OPS_TASK_PROM_USER", ""),
+		PrometheusPassword: envString("OPS_TASK_PROM_PASSWORD", ""),
+		PrometheusToken:    envString("OPS_TASK_PROM_TOKEN", ""),
+
+		Kubeconfig:  envString("OPS_TASK_KUBECONFIG", ""),
+		KubeContext: envString("OPS_TASK_KUBE_CONTEXT", ""),
 	}
 
 	var errs []string
@@ -41,6 +68,7 @@ func Load() (Config, error) {
 	cfg.MaxLogBytes = envInt("OPS_TASK_MAX_LOG_BYTES", cfg.MaxLogBytes, &errs)
 	cfg.TaskTimeout = envDuration("OPS_TASK_TIMEOUT", cfg.TaskTimeout, &errs)
 	cfg.ShutdownTimeout = envDuration("OPS_TASK_SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout, &errs)
+	cfg.ReleasePoll = envDuration("OPS_TASK_RELEASE_POLL", cfg.ReleasePoll, &errs)
 
 	if cfg.DSN == "" {
 		errs = append(errs, "OPS_TASK_DSN is required")
@@ -59,6 +87,9 @@ func Load() (Config, error) {
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		errs = append(errs, fmt.Sprintf("OPS_TASK_SHUTDOWN_TIMEOUT must be positive, got %s", cfg.ShutdownTimeout))
+	}
+	if cfg.ReleasePoll <= 0 {
+		errs = append(errs, fmt.Sprintf("OPS_TASK_RELEASE_POLL must be positive, got %s", cfg.ReleasePoll))
 	}
 	if cfg.Addr == "" {
 		errs = append(errs, "OPS_TASK_ADDR is empty")
