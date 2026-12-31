@@ -1,11 +1,9 @@
-// Command server starts the OpsFlow HTTP server.
+// Command server runs the async task platform.
 package main
 
 import (
 	"context"
 	"errors"
-	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,250 +11,107 @@ import (
 	"syscall"
 	"time"
 
-	"gorm.io/gorm"
-
-	"opsflow/internal/api/handler"
-	"opsflow/internal/api/router"
-	"opsflow/internal/config"
-	"opsflow/internal/database"
-	"opsflow/internal/executor"
-	"opsflow/internal/jenkinsclient"
-	"opsflow/internal/k8sclient"
-	"opsflow/internal/promclient"
-	"opsflow/internal/release"
-	"opsflow/internal/repository"
-	"opsflow/internal/tools"
-	jenkinstools "opsflow/internal/tools/jenkins"
-	k8stools "opsflow/internal/tools/kubernetes"
-	promtools "opsflow/internal/tools/prometheus"
-	"opsflow/internal/worker"
+	"ops-platform/internal/api"
+	"ops-platform/internal/config"
+	"ops-platform/internal/executor"
+	"ops-platform/internal/store"
+	"ops-platform/internal/worker"
 )
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "opsflow:", err)
+		slog.Error("task platform exited with error", "error", err)
 		os.Exit(1)
 	}
-}
+} //只保留run函数，其他函数都放在internal目录下
 
-func run() (runErr error) {
-	configPath := flag.String("config", config.Path(), "path to YAML configuration file")
-	flag.Parse()
-
-	cfg, err := config.Load(*configPath)
+// run runs the task platform. 返回错误时，会退出程序。
+func run() error {
+	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
 
-	logger, err := newLogger(cfg.Log)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	// ctx 只用于退出信号；正在执行的任务不随它取消，靠 ShutdownTimeout 兜底。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	openCtx, cancelOpen := context.WithTimeout(ctx, 10*time.Second) // 用于打开数据库连接的上下文，确保在10秒内打开连接
+	st, err := store.Open(openCtx, cfg.DSN)
+	cancelOpen()
 	if err != nil {
 		return err
 	}
+	defer st.Close()
 
-	var db *gorm.DB
-	if cfg.Database.DSN != "" {
-		db, err = database.Open(database.Config{
-			DSN:             cfg.Database.DSN,
-			MaxOpenConns:    cfg.Database.MaxOpenConns,
-			MaxIdleConns:    cfg.Database.MaxIdleConns,
-			ConnMaxLifetime: time.Duration(cfg.Database.ConnMaxLifetimeSeconds) * time.Second,
-			PingTimeout:     5 * time.Second,
-		})
-		if err != nil {
-			return err
-		}
-		logger.Info("database connected", "max_open_conns", cfg.Database.MaxOpenConns)
-	} else {
-		logger.Info("database disabled: database.dsn is empty")
+	registry := executor.NewRegistry() // 先注册任务实现，确保在启动时注册所有任务类型再进行http服务启动
+	if err := registry.Register(executor.Shell{Timeout: cfg.TaskTimeout, MaxLogBytes: cfg.MaxLogBytes}); err != nil {
+		return err
 	}
-	defer func() {
-		if err := database.Close(db); err != nil && runErr == nil {
-			runErr = fmt.Errorf("close database: %w", err)
-		}
-	}()
+	if err := registry.Register(executor.NewInspect(executor.BuiltinTools(), cfg.TaskTimeout, cfg.MaxLogBytes)); err != nil {
+		return err
+	}
 
-	workflows, trigger, stopWorker, err := buildWorkflowHandler(logger, db, cfg.Kubernetes, cfg.Prometheus, cfg.Jenkins, cfg.Release, cfg.Server.ShutdownTimeoutSeconds)
+	pool, err := worker.New(st, registry, cfg.Workers, cfg.QueueSize, logger)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := stopWorker(); err != nil && runErr == nil {
-			runErr = fmt.Errorf("stop worker: %w", err)
-		}
-	}()
+	pool.Start()
 
-	webhook := handler.NewJenkinsWebhookHandler(logger, cfg.Jenkins.WebhookSecret).WithTrigger(trigger)
-	server := &http.Server{
-		Addr:              cfg.Server.Addr,
-		Handler:           router.New(logger, workflows, webhook),
-		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
-		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
-		IdleTimeout:       time.Duration(cfg.Server.IdleTimeoutSeconds) * time.Second,
-		ReadHeaderTimeout: time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           api.New(st, pool, registry, logger).Handler(), // pool 用于处理任务，registry 用于注册任务类型，logger 用于日志记录
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- server.ListenAndServe()
-	}()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	logger.Info("starting opsflow server",
-		"addr", cfg.Server.Addr,
-		"config", *configPath,
-		"log_level", cfg.Log.Level,
-		"log_format", cfg.Log.Format,
+	serveErr := make(chan error, 1) // 用于接收http服务启动错误的chan
+	go func() { serveErr <- srv.ListenAndServe() }()
+	logger.Info("task platform started",
+		"addr", cfg.Addr,
+		"workers", cfg.Workers,
+		"queue_size", cfg.QueueSize,
+		"task_timeout", cfg.TaskTimeout.String(),
+		"task_types", registry.Types(),
 	)
 
 	select {
-	case sig := <-sigCh:
-		logger.Info("shutting down opsflow server", "signal", sig.String())
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Server.ShutdownTimeoutSeconds)*time.Second)
-		defer cancel()
-		if err := server.Shutdown(ctx); err != nil {
-			return fmt.Errorf("shutdown http server: %w", err)
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			pool.Close()
+			pool.Wait()
+			return err
 		}
-		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve http: %w", err)
-		}
-		return nil
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve http: %w", err)
-		}
-		return nil
-	}
-}
+	case <-ctx.Done():
+	} // 等待退出信号
 
-// buildWorkflowHandler assembles the workflow API dependencies when a database
-// is configured. Without a DB it returns a nil handler so the API endpoints
-// respond 503 while health probes remain available.
-func buildWorkflowHandler(logger *slog.Logger, db *gorm.DB, k8sCfg config.KubernetesConfig, promCfg config.PrometheusConfig, jenkinsCfg config.JenkinsConfig, releaseCfg config.ReleaseConfig, shutdownTimeoutSeconds int) (*handler.WorkflowHandler, *release.Trigger, func() error, error) {
-	noop := func() error { return nil }
-	if db == nil {
-		return nil, nil, noop, nil
-	}
+	logger.Info("shutdown started: no new tasks are accepted",
+		"grace_period", cfg.ShutdownTimeout.String())
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancelShutdown()
 
-	wfRepo, err := repository.NewWorkflowRepository(db)
-	if err != nil {
-		return nil, nil, noop, err
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("http server shutdown incomplete", "error", err)
 	}
-	runRepo, err := repository.NewWorkflowRunRepository(db)
-	if err != nil {
-		return nil, nil, noop, err
-	}
-	stepRepo, err := repository.NewStepRunRepository(db)
-	if err != nil {
-		return nil, nil, noop, err
-	}
+	pool.Close()
 
-	registry := tools.NewToolRegistry(0)
-	if k8sCfg.Enabled {
-		client, err := k8sclient.New(k8sclient.Config{
-			KubeconfigPath: k8sCfg.Kubeconfig,
-			Namespace:      k8sCfg.Namespace,
-			Timeout:        time.Duration(k8sCfg.TimeoutSeconds) * time.Second,
-		})
-		if err != nil {
-			return nil, nil, noop, fmt.Errorf("initialize kubernetes client: %w", err)
-		}
-		if err := k8stools.RegisterAll(registry, client); err != nil {
-			return nil, nil, noop, fmt.Errorf("register kubernetes tools: %w", err)
-		}
-		logger.Info("kubernetes tools registered", "tools", registry.Names())
+	drained := make(chan struct{})
+	go func() {
+		pool.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-shutdownCtx.Done():
+		logger.Warn("grace period expired, aborting running tasks")
+		pool.Cancel()
+		<-drained
 	}
-	if promCfg.Enabled {
-		client, err := promclient.New(promclient.Config{
-			URL:         promCfg.URL,
-			Username:    promCfg.Username,
-			Password:    promCfg.Password,
-			BearerToken: promCfg.BearerToken,
-			Timeout:     time.Duration(promCfg.TimeoutSeconds) * time.Second,
-		})
-		if err != nil {
-			return nil, nil, noop, fmt.Errorf("initialize prometheus client: %w", err)
-		}
-		if err := promtools.RegisterAll(registry, client); err != nil {
-			return nil, nil, noop, fmt.Errorf("register prometheus tools: %w", err)
-		}
-		logger.Info("prometheus tools registered", "tools", registry.Names())
-	}
-	if jenkinsCfg.Enabled {
-		client, err := jenkinsclient.New(jenkinsclient.Config{
-			URL:           jenkinsCfg.URL,
-			Username:      jenkinsCfg.Username,
-			APIToken:      jenkinsCfg.APIToken,
-			WebhookSecret: jenkinsCfg.WebhookSecret,
-			Timeout:       time.Duration(jenkinsCfg.TimeoutSeconds) * time.Second,
-			MaxLogBytes:   jenkinsCfg.MaxLogBytes,
-		})
-		if err != nil {
-			return nil, nil, noop, fmt.Errorf("initialize jenkins client: %w", err)
-		}
-		if err := jenkinstools.RegisterAll(registry, client); err != nil {
-			return nil, nil, noop, fmt.Errorf("register jenkins tools: %w", err)
-		}
-		logger.Info("jenkins tools registered", "tools", registry.Names())
-	}
-	stepExec, err := executor.NewStepExecutor(registry)
-	if err != nil {
-		return nil, nil, noop, err
-	}
-	wfExec, err := executor.NewWorkflowExecutor(stepExec, runRepo, stepRepo)
-	if err != nil {
-		return nil, nil, noop, err
-	}
-	w, err := worker.New(worker.Config{Logger: logger}, runRepo, wfExec)
-	if err != nil {
-		return nil, nil, noop, err
-	}
-	if err := w.Start(context.Background()); err != nil {
-		return nil, nil, noop, fmt.Errorf("start worker: %w", err)
-	}
-	logger.Info("worker started for workflow API")
-
-	var trigger *release.Trigger
-	if releaseCfg.Enabled {
-		eventRepo, err := repository.NewReleaseEventRepository(db)
-		if err != nil {
-			return nil, nil, noop, err
-		}
-		trigger, err = release.NewTrigger(release.Config{
-			WorkflowID:      releaseCfg.WorkflowID,
-			JobWorkflows:    releaseCfg.JobWorkflows,
-			TriggerOnStatus: releaseCfg.TriggerOnStatus,
-			Logger:          logger,
-		}, wfRepo, w, eventRepo)
-		if err != nil {
-			return nil, nil, noop, err
-		}
-		logger.Info("release trigger enabled", "workflow_id", releaseCfg.WorkflowID, "job_workflows", len(releaseCfg.JobWorkflows))
-	}
-
-	stop := func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownTimeoutSeconds)*time.Second)
-		defer cancel()
-		return w.Stop(ctx)
-	}
-	return handler.NewWorkflowHandler(logger, wfRepo, runRepo, stepRepo, w), trigger, stop, nil
-}
-
-func newLogger(cfg config.LogConfig) (*slog.Logger, error) {
-	var level slog.Level
-	if err := level.UnmarshalText([]byte(cfg.Level)); err != nil {
-		return nil, fmt.Errorf("parse log level %q: %w", cfg.Level, err)
-	}
-
-	options := &slog.HandlerOptions{Level: level}
-	switch cfg.Format {
-	case "json":
-		return slog.New(slog.NewJSONHandler(os.Stdout, options)), nil
-	case "text":
-		return slog.New(slog.NewTextHandler(os.Stdout, options)), nil
-	default:
-		return nil, fmt.Errorf("unsupported log format %q", cfg.Format)
-	}
+	logger.Info("shutdown complete")
+	return nil
 }

@@ -1,206 +1,153 @@
-# OpsFlow
+# Ops Automation Platform
 
-OpsFlow 是一个基于 Go 的轻量级云原生运维自动化与工作流平台：用**顺序工作流**编排对 Kubernetes、Prometheus、Jenkins 的只读检查动作，在应用发布后自动核验发布结果，并把每一步的输入、输出、状态落库，形成可追溯的执行记录。
+最小可用的异步任务平台（Go 单体）。先把任务模型、存储、执行器、Worker Pool 和 HTTP API 跑通，作为后续工作流编排与 AIOps 能力的底座。
 
-- 想了解工具参数、API 与配置全表：见 [docs/REFERENCE.md](docs/REFERENCE.md)
-- 想部署上线：见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-
-## 项目用途
-
-### 解决什么问题
-
-应用经 Jenkins 构建并部署到 Kubernetes 之后，通常需要人工逐项确认：Deployment 是否滚动完成、Pod 是否全部 Ready、容器是否反复重启、Prometheus 里的错误率/CPU/内存是否正常、这次发布对应的 Jenkins 构建是否成功。这些检查分散在不同系统，依赖人工点开页面，既难标准化，也难追溯。
-
-OpsFlow 把这类检查抽象为**工作流**：一条工作流包含若干顺序步骤，每个步骤调用一个只读工具，按顺序执行，逐步传递数据，并记录每次执行的结果。
-
-### 典型使用方式
-
-| 使用方式 | 入口 | 说明 |
-| --- | --- | --- |
-| 发布后自动核验 | Jenkins Webhook | Jenkins 构建完成后回调 `POST /api/v1/webhooks/jenkins`，验签、解析 Job/Build/应用/环境后自动提交对应工作流 run，同一 `job + build_number` 幂等去重 |
-| 手动 / CI 触发 | HTTP API | 通过 `POST /api/v1/workflows` 定义工作流、`POST /api/v1/workflows/{id}/runs` 提交执行，再用 `GET /api/v1/runs/{id}` 轮询结果 |
-
-围绕发布核验，仓库内置了三类能力：
-
-- **发布就绪等待**：`kubernetes.release_check` 轮询 Deployment，直到副本数、Pod Ready、容器重启次数与 Rollout 状态全部满足（或超时返回结构化失败）
-- **发布指标验证**：`prometheus.metrics_check` 多次采样应用可用性、HTTP 5xx 错误率、CPU、内存，按阈值与可选发布前基线判定
-- **故障定位**：`kubernetes.diagnose` 一次聚合 Deployment / Pod / Event，识别 CrashLoopBackOff、ImagePullBackOff、OOMKilled、Readiness Probe 失败、副本不足、Rollout 失败等信号
-
-### 当前边界
-
-- **只读**：只查询 K8s / Prometheus / Jenkins，不 apply、不重启 Pod、不触发 Jenkins 构建
-- **不含审批与回滚**：不做自动修复，也不替人做发布决策
-- **顺序工作流**：第一版只支持按顺序执行的步骤，不支持 DAG、条件分支或并行
-- **无内置鉴权与 TLS、无消息队列**：管理 API 需置于可信内网或反向代理之后（见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）
-
-## 工作流数据流向
-
-### 总体流向
+## 架构
 
 ```text
-  Jenkins ──────▶ POST /api/v1/webhooks/jenkins ──┐  HMAC-SHA256 验签
-  （发布完成）                                     │  → 解析事件（job/build/应用/环境/状态）
-                                                  │  → release_events 原子占位去重
-                                                  │  → 按 job_workflows / workflow_id 选定工作流
-                                                  │
-  运维 / CI ────▶ POST /api/v1/workflows[/{id}/runs]  工作流定义 JSON 校验后入库；
-  （定义 / 触发）                                    提交 run 时快照 steps / input / max_execution_time
-                                                  │
-                                                  ▼
-                                    ┌───────────────────────────────┐
-                                    │ PostgreSQL                    │
-                                    │  workflows / workflow_runs    │◀──────────────┐
-                                    │  step_runs / release_events   │               │
-                                    └───────────────┬───────────────┘               │
-                                                    │ PENDING run 的 ID 进入进程内队列 │ 每步状态、输出、
-                                                    ▼                               │ attempts 写回
-                                    ┌───────────────────────────────┐               │
-                                    │ Worker（并发 1、队列缓冲 16）   │               │
-                                    │ 启动时：PENDING 重入队          │               │
-                                    │         RUNNING 标记 FAILED    │               │
-                                    └───────────────┬───────────────┘               │
-                                                    ▼                               │
-                                    ┌───────────────────────────────┐               │
-                                    │ WorkflowExecutor：按顺序执行    │───────────────┘
-                                    │ StepExecutor：单步超时 / 重试   │
-                                    └───────────────┬───────────────┘
-                                                    │ ToolRegistry.Execute
-                          ┌─────────────────────────┼─────────────────────────┐
-                          ▼                         ▼                         ▼
-                  Kubernetes API             Prometheus HTTP API         Jenkins REST API
-                  （client-go 只读）          （只读查询）                （只读查询）
-
-          每一步的输入 = 上一步的输出 + 本步 config（同名键由 config 覆盖）
-          执行结果通过 GET /api/v1/runs/{id} 与 /runs/{id}/steps 查询
+Client
+  │ POST /api/v1/tasks        GET /api/v1/tasks/{id}
+  ▼
+HTTP API (net/http)
+  │ 生成 task_id，写 PostgreSQL(status=pending)，塞进队列
+  ▼
+Task Queue (带缓冲 channel)
+  ▼
+Worker Pool (N 个 goroutine)
+  │ 取任务 → 条件更新抢占 → 执行 shell / go_inspect → 收集 stdout+stderr
+  ▼
+PostgreSQL：status、started_at、finished_at、exit_code、log
 ```
 
-### 按阶段说明
+- API 落库后立即返回 `202 + task_id`，不等执行完成。
+- 任务通过带缓冲 channel 进入 Worker Pool，并发数固定为 `OPS_TASK_WORKERS`。
+- worker 用 `UPDATE tasks SET status='running' WHERE id=$1 AND status='pending'` 抢占任务，天然防重复执行。
+- 状态严格单向：`pending → running → success | failed`。
 
-1. **事件入口（Jenkins Webhook）**
-   `POST /api/v1/webhooks/jenkins` 读取原始请求体（上限 1 MiB），用 `jenkins.webhook_secret` 校验 `X-Hub-Signature-256` HMAC-SHA256 签名；验签通过后解析出 `job_name`、`build_number`、`application`、`environment`、`status`、`build_url`。未启用 `release.enabled` 时只返回事件摘要，不触发任何工作流。
+## 目录结构
 
-2. **去重与工作流选择**
-   启用自动触发后，以 `release_events.dedup_key = jenkins:<job>:<build_number>` 为主键原子占位（`INSERT ... ON CONFLICT DO NOTHING`），重复事件直接返回 `duplicate: true`；仅当构建状态匹配 `release.trigger_on_status`（默认 `SUCCESS`）时触发；优先按 `release.job_workflows[job]` 选择工作流，否则用 `release.workflow_id`。工作流不存在、已禁用或提交失败时回滚占位，允许后续重试。
-
-3. **创建 run 与入队**
-   无论来自 Webhook 还是 `POST /api/v1/workflows/{id}/runs`，最终都由 Worker 将 `PENDING` run 写入 `workflow_runs`：快照工作流的 `steps`，带上 `input`（Webhook 触发时含 `job_name`、`build_number`、`application`、`environment`、`status`、`build_url`、`dedup_key`）与 `max_execution_time`，随后把 run ID 放入进程内带缓冲 channel 并立即返回，HTTP 请求不等待执行完成。channel 只做通知，任务状态始终以数据库为准。
-
-4. **步骤执行与数据传递**
-   Worker 消费 run ID 后交给 `WorkflowExecutor`：run 置为 `RUNNING`，步骤按定义顺序逐个执行。每个步骤创建 `step_runs` 记录（`PENDING` → `RUNNING` → 终态）。**步骤输入 = 上一步输出 + 本步 `config`**（同名键由 `config` 覆盖；第一步的“上一步输出”即 run 的 `input`），因此上一步查询结果可以直接被下一步使用，也可以被 `config` 固定参数覆盖。执行时由 `ToolRegistry` 查找工具并校验输入，`StepExecutor` 为每次尝试叠加步骤 `timeout`。
-
-5. **外部系统调用**
-   工具按命名空间选择对应的只读客户端：`kubernetes.*` 走 client-go 查询 Deployment / ReplicaSet / Pod / Event，`prometheus.*` 走 HTTP API 执行 PromQL 或指标采样，`jenkins.*` 走 REST API 查询 Job / Build / 控制台日志。错误按类型分为业务错误（参数错误、资源不存在、权限不足等，不重试）与系统错误（超时、5xx、网络错误，可按 `retry` / `retry_interval` 重试）。
-
-6. **状态回落与结果查询**
-   每个步骤结束时把状态、输出、错误信息与实际尝试次数写回 `step_runs`，并把输出作为下一步输入；`on_failure: fail`（默认）终止后续步骤，`on_failure: skip` 记录失败后继续但整条 run 最终仍为 `FAILED`。全部步骤完成、失败或被取消后，`workflow_runs` 写入终态（`SUCCESS` / `FAILED` / `CANCELLED`）与 `finished_at`。客户端通过 `GET /api/v1/runs/{id}`、`GET /api/v1/runs/{id}/steps` 读取状态、载荷与每步输出。
-
-7. **超时、取消与恢复**
-   `max_execution_time` 为整条 run 叠加总截止时间（覆盖所有步骤、重试与重试间隔）；`POST /api/v1/runs/{id}/cancel` 可取消执行中的 run（置 `CANCELLED`），排队中的 `PENDING` run 直接标记 `CANCELLED`。进程优雅停机时会取消在途 run（置 `CANCELLED`）；异常崩溃遗留的 `RUNNING` run 在下次启动时标记为 `FAILED` 且不自动重跑，`PENDING` 的 run 会重新入队。
-
-### 一个发布验证工作流的数据流示例
-
-```yaml
-name: release-verify
-max_execution_time: 2m
-steps:
-  - id: readiness
-    tool: kubernetes.release_check
-    timeout: 90s
-    config:
-      deployment: deploy-app
-      namespace: prod
-  - id: metrics
-    tool: prometheus.metrics_check
-    timeout: 60s
-    config:
-      namespace: prod
-      samples: 3
-      baseline_lookback_seconds: 600
-  - id: diagnosis
-    tool: kubernetes.diagnose
-    timeout: 15s
-    on_failure: skip
-    config:
-      deployment: deploy-app
-      namespace: prod
+```text
+ops-platform/
+├── cmd/server/main.go              # 组装：配置 → Store → Executor → Worker Pool → HTTP → 优雅退出
+├── internal/
+│   ├── config/                     # 环境变量配置
+│   ├── task/task.go                # Task 模型、状态枚举、ID 生成、创建校验
+│   ├── store/
+│   │   ├── store.go                # Store 接口与 Filter / Finish
+│   │   ├── postgres.go             # PostgreSQL 实现（pgx v5）
+│   │   ├── schema.sql              # tasks 表结构，启动时幂等执行
+│   │   ├── storetest/fake.go       # 供测试使用的内存 Store
+│   │   └── postgres_test.go        # 需要 OPS_TASK_DSN 的集成测试
+│   ├── executor/
+│   │   ├── registry.go             # map[type]Handler 注册表
+│   │   ├── shell.go                # 外部命令执行（合并 stdout/stderr、超时、日志截断）
+│   │   ├── inspect.go              # go_inspect 同进程巡检工具（内置 runtime_info）
+│   │   └── output.go               # 日志限长缓冲
+│   ├── worker/pool.go              # 固定 N 个 goroutine + 带缓冲 channel
+│   └── api/server.go               # REST 接口
+└── README.md
 ```
 
-- Jenkins 回调触发时，run 的 `input` 带入 `job_name` / `build_number` 等事件字段；`readiness` 步骤的 `config` 覆盖其查询参数，输出结构化检查结果（`healthy`、`checks`、`failed_checks`）。
-- `readiness` 的输出整体成为 `metrics` 步骤的输入底稿，`metrics` 的 `config` 中的阈值、采样参数会覆盖同名键（未识别的键会被工具忽略）；Webhook 触发带入的 `job_name`、`build_number`、`application`、`environment` 等事件字段同样保留在每一步的输入记录中。
-- 每一步的输出都保存在 `step_runs.output`，即使步骤超时或返回 `healthy: false` 也能在运行记录中查到，供后续汇总（Phase 4.4）使用。
+## 数据模型
 
-> 步骤间输出会整体合并传递，连续使用同一类工具时注意上一步输出中的字段（如 `query`）可能与下一步参数冲突，详见 [docs/INTEGRATION_TEST.md](docs/INTEGRATION_TEST.md)。
-
-## 快速开始
-
-环境要求：Go 1.22 或更高版本。
-
-```bash
-make run                      # 默认读取 configs/config.yaml，监听 :8080
-# 或：go run ./cmd/server -config configs/config.yaml
+```go
+type Task struct {
+    ID         string     `json:"id"`
+    Name       string     `json:"name"`
+    Type       string     `json:"type"`       // "go_inspect" | "shell"
+    Command    string     `json:"command"`    // 脚本路径或巡检工具名
+    Args       []string   `json:"args"`
+    Status     Status     `json:"status"`     // pending | running | success | failed
+    ExitCode   int        `json:"exit_code"`
+    Log        string     `json:"log"`        // 合并 stdout/stderr，超长截断
+    CreatedAt  time.Time  `json:"created_at"`
+    StartedAt  *time.Time `json:"started_at"`
+    FinishedAt *time.Time `json:"finished_at"`
+    Error      string     `json:"error,omitempty"`
+}
 ```
 
-验证健康检查：
+任务 ID 形如 `task-<16 位十六进制>`；`args` 以 JSONB 存库；时间字段为 `TIMESTAMPTZ`，JSON 序列化为 RFC3339Nano。
 
-```bash
-curl http://127.0.0.1:8080/healthz   # {"status":"ok"}
-curl http://127.0.0.1:8080/readyz    # {"status":"ready"}
-```
-
-数据库（PostgreSQL）与迁移：
-
-```bash
-OPSFLOW_DATABASE_DSN='postgres://user:password@localhost:5432/opsflow?sslmode=disable' make migrate
-```
-
-- `database.dsn` 为空时服务仍可启动，但工作流 API 全部返回 `503`。
-- Kubernetes / Prometheus / Jenkins 工具默认不注册，需在配置中将对应 `*.enabled` 设为 `true` 并填好连接信息（见 `configs/config.example.yaml`）。
-- Webhook 需配置 `jenkins.webhook_secret`，自动触发需 `release.enabled: true` 及工作流映射。
-
-## 接口与工具速览
-
-### HTTP 端点
+## API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/healthz` / `/readyz` | 存活 / 就绪探测（不检查数据库） |
-| `POST` | `/api/v1/workflows` | 创建工作流（JSON 定义与 YAML Schema 字段一致） |
-| `GET` | `/api/v1/workflows` | 列出工作流 |
-| `GET` | `/api/v1/workflows/{id}` | 查询单个工作流 |
-| `POST` | `/api/v1/workflows/{id}/runs` | 提交异步执行，返回 `run_id` |
-| `GET` | `/api/v1/runs/{id}` | 查询运行状态与载荷 |
-| `GET` | `/api/v1/runs/{id}/steps` | 查询步骤执行记录与输出 |
-| `POST` | `/api/v1/runs/{id}/cancel` | 取消排队或执行中的 run |
-| `POST` | `/api/v1/webhooks/jenkins` | 接收 Jenkins 发布事件（HMAC-SHA256 验签） |
+| POST | `/api/v1/tasks` | 创建任务，返回 `202 {"id":"task-...","status":"pending"}` |
+| GET | `/api/v1/tasks/{id}` | 查询单个任务，不存在返回 404 |
+| GET | `/api/v1/tasks?status=&limit=` | 列表，默认 `limit=20`，上限 200 |
 
-### 内置工具
+创建请求体：
 
-| 命名空间 | 工具 | 用途 |
+```json
+{"name": "pod 巡检", "type": "shell", "command": "echo", "args": ["hi"]}
+```
+
+- `type` 必须是已注册的执行器类型，否则 400。
+- `command` 必填；`name` 省略时取 `command`。
+- 未知字段会被拒绝，便于尽早发现调用方拼写错误。
+- 队列已满时返回 503，并把该任务直接记为 `failed`（`error` 说明原因），不会留下永远 pending 的孤儿记录。
+
+```bash
+curl -s -X POST localhost:8080/api/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"shell","command":"sh","args":["-c","echo hello; echo oops >&2; exit 3"]}'
+curl -s localhost:8080/api/v1/tasks/task-xxxxxxxxxxxxxxxx
+```
+
+## 执行器
+
+- `shell`：`exec.CommandContext` 直接执行 `command` + `args`，不经过 shell 解析；stdout/stderr 合并成 `log`；超过 `OPS_TASK_MAX_LOG_BYTES`（默认 64 KiB）截断并附截断提示；超时后 `exit_code=-1`，`error` 说明超时。
+- `go_inspect`：同进程巡检工具，`command` 即工具名，当前内置 `runtime_info`（Go 版本、goroutine 数、堆内存、GC 次数）。新增工具只需在 `executor.BuiltinTools()` 注册。
+- 两种执行器共用一个超时（`OPS_TASK_TIMEOUT`，默认 5m），可按需在各 handler 上单独收窄。
+
+## 配置
+
+| 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| Kubernetes | `kubernetes.deployment_status` / `pod_status` / `pod_events` / `rollout_status` | 查询 Deployment、Pod、事件与滚动状态 |
-| Kubernetes | `kubernetes.diagnose` | 聚合故障识别结果（7 类异常信号） |
-| Kubernetes | `kubernetes.release_check` | 轮询等待发布就绪 |
-| Prometheus | `prometheus.query` / `query_range` | 即时 / 区间 PromQL 查询（含内置模板） |
-| Prometheus | `prometheus.metrics_check` | 多次采样 + 阈值/基线判定发布指标 |
-| Jenkins | `jenkins.job_status` / `build_status` / `build_log` | 查询 Job、Build 与控制台日志 |
+| `OPS_TASK_ADDR` | `:8080` | HTTP 监听地址 |
+| `OPS_TASK_DSN` | 必填 | PostgreSQL DSN，例如 `postgres://user:pass@localhost:5432/ops?sslmode=disable` |
+| `OPS_TASK_WORKERS` | `4` | worker goroutine 数量 |
+| `OPS_TASK_QUEUE_SIZE` | `256` | 队列缓冲长度 |
+| `OPS_TASK_TIMEOUT` | `5m` | 单个任务执行超时 |
+| `OPS_TASK_MAX_LOG_BYTES` | `65536` | 单条任务日志上限 |
+| `OPS_TASK_SHUTDOWN_TIMEOUT` | `30s` | 优雅退出总时长 |
 
-工具输入输出、错误分类与配置字段全表见 [docs/REFERENCE.md](docs/REFERENCE.md)。
+## 运行
 
-## 文档导航
+服务启动时会幂等执行 `internal/store/schema.sql`（`CREATE TABLE/INDEX IF NOT EXISTS`），无需单独的迁移步骤。
 
-| 文档 | 内容 |
-| --- | --- |
-| [docs/REFERENCE.md](docs/REFERENCE.md) | 详细参考：工具参数与输出、工作流 Schema、执行引擎与失败处理、Worker、API、配置全表、已知限制 |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 部署指南：构建、数据库迁移、配置与凭据、K8s RBAC、systemd、Nginx、验收、升级回滚与故障排查 |
-| [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | 数据模型、状态枚举、表结构与字段 |
-| [docs/INTEGRATION_TEST.md](docs/INTEGRATION_TEST.md) | 集成测试夹具、场景与真实基础设施测试套件 |
-| [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md) | 开发日志与各阶段验证记录 |
-| [examples/](examples/) | 工作流 YAML 示例（`deployment-check.yaml`、`release-verify.yaml`） |
+```bash
+go build -o bin/server ./cmd/server
+OPS_TASK_DSN='postgres://user:pass@localhost:5432/ops?sslmode=disable' ./bin/server
+```
 
-## 当前限制（摘要）
+优雅退出：收到 `SIGINT`/`SIGTERM` 后先停止接收新请求与新任务，再等正在执行的任务结束；超过 `OPS_TASK_SHUTDOWN_TIMEOUT` 仍未结束则取消执行上下文并落库为失败。
 
-- 无内置 HTTP 鉴权与 TLS；无工作流更新/删除接口与分页接口。
-- `/readyz` 不检查数据库连接状态。
-- Worker 并发固定为 1、队列缓冲 16，未配置化；高发布频率下 run 会排队执行。
-- 工具默认不注册；`release_check` / `metrics_check` 的结果只在步骤输出中，健康汇总结论待 Phase 4.4 实现。
-- K8s / Prometheus / Jenkins 工具与集成测试目前通过 fake clientset 与 `httptest.Server` 验证，尚未在真实基础设施上端到端运行；完整限制清单见 [docs/REFERENCE.md](docs/REFERENCE.md) 末尾。
+## 验证
+
+```bash
+go build ./...
+go vet ./...
+go test -count=1 ./...
+# 需要真实 PostgreSQL 的 Store 集成测试
+OPS_TASK_DSN='postgres://user:pass@localhost:5432/ops?sslmode=disable' go test -count=1 ./internal/store/
+```
+
+验收自测清单：
+
+1. `curl -X POST` 创建任务，立刻拿到 `task_id` 且状态为 `pending`。
+2. 轮询 `GET` 能看到 `pending → running → success` 的变化。
+3. 故意提交会失败的命令，状态变 `failed`，`exit_code` 非零、日志里有 stderr。
+4. 连续提交 50 个任务，并发数不超过 worker 数，且全部有最终状态（`GET /api/v1/tasks?limit=50`）。
+
+## V1 刻意不做
+
+优先级队列、失败重试、分布式 Worker、MQ、容器化执行。日志先直接存 DB 字段，等单条日志超过几十 KB 再考虑挪到对象存储。
+
+## 已知边界
+
+- 单机单体：队列在进程内，重启后 DB 中仍为 `pending` 的任务不会自动重跑（重启恢复留待后续版本）。
+- `shell` 执行器面向受信任的内部调用者，未做沙箱隔离；超时只终止直接子进程（`cmd.WaitDelay` 保证 Wait 及时返回，孙进程可能存活）。
+- 无鉴权、无多租户、无指标/追踪导出。
+- 最新一条任务的 `log` 会随 `GET` 一起返回，超大日志按 `OPS_TASK_MAX_LOG_BYTES` 截断。
